@@ -71,8 +71,11 @@ public struct Volume: Sendable {
       .volumeIsLocalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeNameKey,
     ])
     guard r.volumeIsLocal == true else { throw AtlasError.invalid("仅支持本地磁盘") }
-    capacity = Int64(r.volumeTotalCapacity ?? 0)
-    available = Int64(r.volumeAvailableCapacity ?? 0)
+    guard let total = r.volumeTotalCapacity, let free = r.volumeAvailableCapacity,
+      total > 0, free >= 0
+    else { throw AtlasError.invalid("卷容量未知或已离线") }
+    capacity = Int64(total)
+    available = Int64(free)
     name = r.volumeName ?? "本地磁盘"
   }
 }

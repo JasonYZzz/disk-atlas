@@ -15,36 +15,63 @@ public struct Snapshot: Codable, Identifiable, Sendable {
   public let entries: [Entry]
   public let partial: Bool
   let scope: String
-  public init(_ report: Report) {
+  public let deep: Bool?
+  public init(_ report: Report, deep: Bool = false) {
     id = UUID()
     date = report.date
     total = report.root.bytes
-    scope = Self.key(report)
-    partial =
-      report.root.incomplete || report.root.children.count > 5000
-      || Set(report.root.children.prefix(5000).map(\.identity)).count
-        != min(5000, report.root.children.count)
+    self.deep = deep
+    scope = Self.key(report, deep: deep)
+    let limit = deep ? 15000 : 5000
+    var items = [Entry]()
     var seen = Set<Identity>()
-    entries = report.root.children.prefix(5000).compactMap { n in
-      guard seen.insert(n.identity).inserted else { return nil }
-      return Entry(name: n.name, key: n.identity, partial: n.incomplete, size: n.bytes)
+    var incomplete = report.root.incomplete
+    func add(_ n: Node) {
+      guard items.count < limit, seen.insert(n.identity).inserted else {
+        incomplete = true
+        return
+      }
+      let relative = n.path.dropFirst(report.root.path == "/" ? 1 : report.root.path.count + 1)
+      items.append(
+        Entry(name: String(relative), key: n.identity, partial: n.incomplete, size: n.bytes))
     }
+    for n in report.root.children.prefix(limit) { add(n) }
+    if report.root.children.count > limit { incomplete = true }
+    if deep {
+      // Include rebuildable caches before filling the remaining budget with large subtrees.
+      for n in report.rebuild where !seen.contains(n.identity) { add(n) }
+      func descend(_ parent: Node) {
+        for n in parent.children {
+          if items.count >= limit {
+            incomplete = true
+            break
+          }
+          if !seen.contains(n.identity) { add(n) } else if n.risk != .build { incomplete = true }
+          if n.isDirectory { descend(n) }
+        }
+      }
+      for n in report.root.children.prefix(limit) where n.isDirectory { descend(n) }
+    }
+    partial = incomplete
+    entries = items
   }
-  static func key(_ report: Report) -> String {
-    Data(SHA256.hash(data: Data(report.scope.utf8))).base64EncodedString()
+  static func key(_ report: Report, deep: Bool = false) -> String {
+    (deep ? "deep-" : "") + Data(SHA256.hash(data: Data(report.scope.utf8))).base64EncodedString()
   }
   public struct Delta: Identifiable {
     public let id = UUID()
     public let name: String
     public let change: Int64
     public let label: String
+    public var currentPath: String?
   }
-  public func changes(since old: Snapshot) -> [Delta] {
+  public func changes(since old: Snapshot, root: String? = nil) -> [Delta] {
     guard old.scope == scope else { return [] }
     var result = [Delta]()
     var prior = Dictionary(
       old.entries.map { ($0.key, $0) }, uniquingKeysWith: { a, b in a.size >= b.size ? a : b })
     for e in entries {
+      let path = root.map { ($0 as NSString).appendingPathComponent(e.name) }
       if let before = prior.removeValue(forKey: e.key) {
         guard !e.partial && !before.partial else { continue }
         if before.size != e.size || before.name != e.name {
@@ -53,11 +80,11 @@ public struct Snapshot: Codable, Identifiable, Sendable {
               name: e.name, change: e.size - before.size,
               label: e.name == before.name ? "大小变化" : "原名 " + before.name))
         }
-      } else if !old.partial && !e.partial {
-        result.append(Delta(name: e.name, change: e.size, label: "首次发现"))
+      } else if !partial && !old.partial && !e.partial {
+        result.append(Delta(name: e.name, change: e.size, label: "首次发现", currentPath: path))
       }
     }
-    if !partial {
+    if !partial && !old.partial {
       result += prior.values.filter { !$0.partial }.map {
         Delta(name: $0.name, change: -$0.size, label: "本次未发现")
       }
@@ -130,19 +157,36 @@ public final class History: @unchecked Sendable {
       "INSERT OR REPLACE INTO records VALUES(?,?,?,?)",
       [id.uuidString, scope, String(date.timeIntervalSince1970)], data: JSONEncoder().encode(value))
   }
-  public func store(_ snapshot: Snapshot) throws {
+  public func store(_ snapshot: Snapshot, days: Int = 30, megabytes: Int = 64) throws {
     try save(snapshot, id: snapshot.id, scope: snapshot.scope, date: snapshot.date)
-    try prune()
+    try prune(days: days, megabytes: megabytes)
   }
-  private func prune() throws {
+  private func prune(days: Int = 30, megabytes: Int = 64) throws {
     try run(
       "DELETE FROM records WHERE scope!='operations' AND created < ?",
-      [String(Date().addingTimeInterval(-30 * 86400).timeIntervalSince1970)])
+      [String(Date().addingTimeInterval(-Double(max(1, days)) * 86400).timeIntervalSince1970)])
+    try run(
+      """
+      DELETE FROM records WHERE id IN (
+        SELECT id FROM (
+          SELECT id, sum(length(payload)) OVER (ORDER BY created DESC, rowid DESC) AS bytes
+          FROM records WHERE scope!='operations'
+        ) WHERE bytes > CAST(? AS INTEGER)
+      )
+      """, [String(max(1, megabytes) * 1_000_000)])
   }
-  public func snapshots(for report: Report) throws -> [Snapshot] {
+  public func remeasure(_ id: UUID) throws {
+    let list = try receipts().filter { $0.batch == id }
+    guard let updated = list.first?.measurement?.refreshed() else { return }
+    for var item in list {
+      item.measurement = updated
+      try save(item)
+    }
+  }
+  public func snapshots(for report: Report, deep: Bool = false) throws -> [Snapshot] {
     try run(
       "SELECT payload FROM records WHERE scope=? ORDER BY created DESC LIMIT 32",
-      [Snapshot.key(report)]
+      [Snapshot.key(report, deep: deep)]
     ).map { try JSONDecoder().decode(Snapshot.self, from: $0) }
   }
   public func clearSnapshots() throws { try run("DELETE FROM records WHERE scope!='operations'") }

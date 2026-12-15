@@ -1,73 +1,81 @@
 # Disk Atlas
 
-本机磁盘空间分析与整理工具。使用 SwiftUI、AppKit 和 SQLite。可离线使用，无需账号、模型或第三方服务。
+本地优先的 macOS 磁盘空间分析工具。选择一个文件夹，找出空间去向、比较两次扫描的变化，再按容量目标逐项复核清理建议。无需注册，无需联网，默认只读元数据。
 
-**macOS 14+ · Swift 6 工具链 · MIT · 0.1.0 预览版**
+**macOS 14+ · Apple Silicon 与 Intel · MIT**　[下载通用版](https://github.com/JasonYZzz/disk-atlas/releases/latest/download/Disk-Atlas-universal.zip) · [SHA-256 校验文件](https://github.com/JasonYZzz/disk-atlas/releases/latest/download/Disk-Atlas-universal.zip.sha256) · [版本记录](https://github.com/JasonYZzz/disk-atlas/releases)
 
-![三种主题的设计原型](previews/compare.png)
+![星图按目录层级显示空间占用，可通过列表进入较小的扇区](previews/Orbit.png)
 
-上图为设计原型。原生应用从你选定的目录开始，星图展示该目录的真实层级和分配空间。可在右上角切换星图、macOS 和像素森林三个主题。
+## 安装和首次扫描
 
-## 从源码启动
+下载 ZIP 和同一版本的校验文件，在下载目录执行以下命令。解压后将 `Disk Atlas.app` 拖入「应用程序」。当前发行包使用本地 ad hoc 签名，未经过 Apple 公证。若 macOS 阻止打开，可以在本机从源码构建。
 
-安装 Xcode 16 或更新版本，或带 Swift 6 和 Swift Testing 的 Command Line Tools。无需第三方包。
+```bash
+shasum -a 256 -c Disk-Atlas-universal.zip.sha256
+```
+
+1. 按 ⌘O 或拖入本地目录。建议从下载文件夹或工作项目开始。左下角「扫描范围」列出跳过项和读取限制。
+2. 打开「文件浏览 → 全部文件」，按路径、类型、大小、修改时间和风险筛选。可保存一组条件。点击眼睛图标或在预览按钮获得焦点时按空格查看文件，⌘[ 返回上级目录。
+3. 按 ⌘R 重扫同一范围，在「空间变化」中比较两次记录。需要追踪项目内部的增长时，勾选深层记录，再扫描两次。切换模式或改变排除范围会使用独立基线。
+4. 打开「清理建议」，选择「再腾出」或「最终可用」，输入 GB 数。可比较最少项目、较小超额和避开下载缓存三种方案。打开文件夹详情可保留项目，防止加入清单。
+5. 核对路径、修改时间和重建代价，退出相关应用，再确认移入系统废纸篓。清单在扫描完成后 15 分钟失效。前往「操作记录」按批次查看结果、尝试恢复或复测可用量。
+
+**移入废纸篓后仍占空间。** 例如导出需要最终可用 40 GB，当前可用 15 GB，缺口为 25 GB。即使建议的缓存合计 18 GB，只要卷读数没变，实际缺口仍为 25 GB。其他进程写入、APFS 共享块、压缩和系统快照也可能影响读数。
+
+## 四种视图
+
+| macOS · 侧栏列表 | Switch · 每页五项，灰色条段表示其余占用 | 日蚀 · 光谱环与列表联动 |
+| --- | --- | --- |
+| [![macOS](previews/macOS.png)](previews/macOS.png) | [![Switch](previews/Switch.png)](previews/Switch.png) | [![日蚀](previews/Eclipse.png)](previews/Eclipse.png) |
+
+星图为默认主题。右上角或偏好设置中可切换外观，当前路径和清单保持不变。旧像素森林偏好自动映射到 Switch。截图使用同一临时样本。
+
+## 查重、导出与菜单栏
+
+- **本地查重** 在「文件浏览」中单独授权。完全相同模式先按大小分组，再校验 SHA-256 和逐字节比对。跳过空文件、共享硬链接、受保护或不可读的内容。查重不会自动勾选文件，已识别的重复组需保留至少一份未变化的副本。
+- **相似图片** 是只读实验，按缩略图特征分组，可能误判。单张上限 32 MiB，最多 4,096 个特征组。
+- **导出摘要** 可预览匿名 JSON，不含文件名和路径。分享前仍需检查容量、分类和时间等信息。
+- **低空间提示** 在偏好设置中打开菜单栏，扫描后选择监测当前卷和阈值。应用运行时每分钟检查可用空间。点击菜单项才扫描监测目录，关闭监测或菜单栏可停止轮询。
+
+## 数据和操作边界
+
+- 扫描只覆盖所选本地范围，不跟随目录内的链接，不跨卷，跳过特殊文件、部分系统目录和已识别的云端占位文件。硬链接首次遇到时计量，容量按分配块统计，使用十进制单位。扫描树驻留内存，大目录建议分批分析。
+- 仅对符合特征、超过 30 天未修改且完整可读的部分 Next.js、SwiftPM、Xcode、npm 和 Homebrew 缓存提供规划。较小超额使用有限搜索。建议无法保证可重新下载或重新编译。旧视频、安装包和归档需手动核对，可能是唯一副本。
+- 操作前重新检查身份和子树指纹。路径复核与移动之间仍有并发变化窗口，请避免处理正在写入的目录。应用不提权、不永久删除、不清空废纸篓。恢复时若原目录已变更、原位置有同名项目或废纸篓项目已丢失，恢复会停止。中断后请在 Finder 中确认。
+- 偏好保存在 UserDefaults。SQLite 文件位于 `~/Library/Application Support/DiskAtlas/atlas.sqlite`，未额外加密。默认保存一级名称及容量，最多 5,000 项。深层模式保存相对路径，最多 15,000 项。父子项变化不能相加。部分扫描仅比较完整的共同项。
+- 快照默认保留 30 天、数据上限 64 MB，调整后的限制在写入时应用。关闭记录不会清空已有数据。操作记录含完整路径，需单独移除。移除后会失去对应的应用内恢复入口。
+
+## 从源码构建
+
+使用 Xcode 16+ 或提供 Swift 6 和 Swift Testing 的 Command Line Tools。无需第三方依赖。
 
 ```bash
 git clone https://github.com/JasonYZzz/disk-atlas.git
 cd disk-atlas
 Scripts/test.sh
 Scripts/build.sh
+Scripts/smoke.sh
 open "dist/Disk Atlas.app"
 ```
 
-构建脚本按当前架构生成应用与 ZIP，默认使用本地 ad hoc 签名。可用 `SIGN_IDENTITY` 指定自己的签名身份。脚本不会提交公证。打包的 CLI 位于应用内的 `Contents/MacOS/atlas`。调试时可直接 `swift run DiskAtlas`。
+`swift run DiskAtlas` 启动调试版。默认构建当前架构，`UNIVERSAL=1 Scripts/build.sh` 生成通用版 ZIP 及校验文件。可通过 `SIGN_IDENTITY` 指定签名身份。测试默认使用隔离目录，`ATLAS_TEST_TRASH=1 Scripts/test.sh` 会另用临时文件执行真实废纸篓往返。
 
-## 如何使用
-
-1. 按 ⌘O、拖入文件夹，或选择扫描下载目录。不会自动扫描整机。⌘, 打开偏好设置，可排除目录、关闭快照或启用菜单栏图标。
-2. 在星图悬停读数，点圆环或列表进入目录。小扇区可通过列表访问。文件浏览支持排序、筛选和 Finder 定位。大文件页显示全范围前 200 个文件，各类型最多列出 50 个。
-3. 再次扫描同一范围后，打开空间变化查看一级目录增量、同层改名、新增及消失的项目。相同标识下的移动只在一级条目之间识别。变更排除目录后需要重建比较基线。
-4. 在清理建议中输入容量目标，先看预计候选体积与差额。检查每项的路径、用途和修改日期。文件只是长期未修改，并不代表它不再使用。
-5. 主动勾选、确认退出相关应用，再复核清单。成功的项目移入系统废纸篓。**废纸篓中的文件仍占用磁盘空间。** 在操作记录中可以尝试恢复。原位置有同名文件、原目录已替换或废纸篓项目已清空时，恢复会停止。移除记录会失去应用内的恢复入口。
-
-## 数据和限制
-
-- 仅扫描本机所选范围，默认不读文件正文。跳过目录内链接、特殊文件、其他卷、部分系统目录、已识别的云占位文件。根目录下的独立挂载点可能需单独选择。未读项目在扫描范围中计数，最多列出前 200 条。尊重 macOS 权限，不主动申请管理员权限。
-- 占用根据文件分配块统计，按十进制显示。硬链接仅在第一个遇到的路径计量，稀疏文件的逻辑长度单独显示。不含文件系统目录开销。APFS 共享块、快照、压缩和其他进程的写入会影响实际变化。
-- 自动规划只考虑符合特征、超过 30 天未修改且完整可读的构建或下载缓存。规则覆盖部分 Next.js、SwiftPM、Xcode、npm 和 Homebrew 目录。包含链接、数据库、未知权限等情况时保守跳过，可能没有候选。旧安装包、归档或视频需手选。规则只检查元数据和目录特征，无法证明可重建、检测全部占用进程或确认备份。算法先最小化项目数，再在有界搜索内减少超额。
-- 计划在扫描后 15 分钟内有效。移动前核对目录和对象身份、修改时间及子树指纹。系统按路径执行移动，复核和操作之间存在极短的并发变更窗口。避免在多人可写或持续变化的目录中清理。无永久删除、清空废纸篓和自动重试逻辑。中断的条目需在 Finder 人工核实。
-- 设置保存在 UserDefaults。SQLite 位于 `~/Library/Application Support/DiskAtlas/atlas.sqlite`，未额外加密。默认快照记录一级名称及容量，最多 5,000 项，每次开启应用和写快照时清理超过 30 天的数据。界面读取最近 32 次。关闭快照不自动清除既有记录。移动及恢复记录包含完整路径，需单独移除。
-- 扫描树驻留内存，规模随文件数量增长。建议先选择项目、下载或缓存目录。未完成百万文件、跨机、多卷恢复、VoiceOver 与全部 macOS 版本验收。
-
-## 只读 CLI
+## 只读 CLI 与可选 Codex 插件
 
 ```bash
 swift run atlas scan "$HOME/Downloads" --json --goal-gb 5
-.build/debug/atlas scan "$PWD" --exclude "$PWD/.build" --paths
+swift run atlas scan "$PWD" --exclude "$PWD/.build" --available-gb 40 --json
 ```
 
-默认输出匿名编号、文件计数、占用和分类汇总。`--paths` 会显示完整路径。CLI 不保存快照，不执行文件移动。传给模型的汇总数据会进入对话上下文。
+`--goal-gb` 表示额外空间，`--available-gb` 表示最终可用量，二选一。CLI 不写快照、不读取应用偏好、不移动文件。默认隐藏名称和路径，`--paths` 会显示完整路径。JSON 中 `requiredBytes` 为目标缺口，`shortfallBytes` 为扣除候选后的估算差额。
 
-## 可选 Codex 插件
-
-不影响应用独立运行。将构建的应用放到 /Applications，或明确提供本地构建路径。在仓库根目录执行以下命令安装本地插件。
+将应用放入「应用程序」，在仓库根目录执行以下命令安装可选插件。插件仅调用只读 CLI，分享给模型的汇总会进入会话。
 
 ```bash
 codex plugin marketplace add "$PWD"
 codex plugin add disk-atlas@disk-atlas-local
 ```
 
-在新对话中请求 Disk Atlas 分析指定目录。插件仅引导调用只读 CLI，文件操作由本机界面复核。不同 Codex 版本和组织策略可能限制插件安装。
+## 反馈与许可
 
-## 开发与测试
-
-- `Sources/AtlasCore` 包含扫描、分类、规划、SQLite 快照与操作记录。
-- `Sources/DiskAtlas` 包含 AppKit 生命周期、SwiftUI 窗口和 Canvas 可视化。
-- `Sources/AtlasCLI` 和 `Integrations/codex` 提供可选接口。
-- `Scripts/test.sh` 使用隔离目录验证计算、失效、冲突、部分失败和恢复。设置 `ATLAS_TEST_TRASH=1` 会额外对新建的临时文件执行一次真实的系统废纸篓往返测试。
-- `Scripts/smoke.sh` 在打包后验证 CLI。Debug 构建支持 `--visual-test 样本目录 已存在的截图目录`，输出 0.png 至 7.png，请使用空的输出目录。窗口截图会显示所选路径和磁盘容量。
-- [设计决策](决策记录.md) · [设计期方案与性能目标](技术方案.md) · [模拟数据原型](index.html)
-
-## 许可
-
-沿用 [MIT](LICENSE)。设计期 HTML 内嵌 Lucide 许可。应用使用系统图标和独立绘制的图形。设计参考 [Khazix Skills](https://github.com/KKKKhazix/khazix-skills) 与 [Mole](https://github.com/tw93/Mole)。
+[反馈问题](https://github.com/JasonYZzz/disk-atlas/issues)时请附系统版本、芯片架构和可复现步骤，移除个人路径。欢迎提交包含测试结果的改动。项目采用 [MIT 许可](LICENSE)。设计参考 [Khazix Skills](https://github.com/KKKKhazix/khazix-skills) 和 [Mole](https://github.com/tw93/Mole)。

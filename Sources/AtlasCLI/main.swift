@@ -4,7 +4,7 @@ import Foundation
 let args = Array(CommandLine.arguments.dropFirst())
 let help = """
   Disk Atlas · 只读分析
-  atlas scan <本机文件夹> [--json] [--paths] [--goal-gb N] [--exclude 绝对路径]
+  atlas scan <本机文件夹> [--json] [--paths] [--goal-gb N | --available-gb N] [--exclude 绝对路径]
   默认隐藏名称和路径，不创建快照。--paths 会显示完整路径。
   """
 if args.contains("--help") || args.isEmpty {
@@ -16,7 +16,8 @@ do {
   var index = 2
   var paths = false
   var json = false
-  var goal: Int64 = 0
+  var gb: String?
+  var final = false
   var exclude = [String]()
   while index < args.count {
     let option = args[index]
@@ -24,9 +25,10 @@ do {
     switch option {
     case "--paths": paths = true
     case "--json": json = true
-    case "--goal-gb" where index < args.count:
-      guard let n = Double(args[index]), n > 0, n < 1e8 else { throw AtlasError.invalid("无效的目标容量") }
-      goal = Int64(n * 1e9)
+    case "--goal-gb", "--available-gb":
+      guard index < args.count, gb == nil else { throw AtlasError.invalid("目标参数重复或缺失") }
+      gb = args[index]
+      final = option == "--available-gb"
       index += 1
     case "--exclude" where index < args.count:
       exclude.append(try physicalPath(args[index]))
@@ -35,31 +37,12 @@ do {
     }
   }
   let report = try Scanner.scan(URL(fileURLWithPath: args[1]), excluding: exclude)
-  func rows(_ list: [Node]) -> [[String: Any]] {
-    list.enumerated().map { i, node in
-      [
-        "name": paths ? node.path : "item-\(i+1)", "allocatedBytes": node.bytes,
-        "logicalBytes": node.logical, "files": node.files, "partial": node.incomplete,
-        "policy": node.risk.name,
-      ]
-    }
+  let capacity = gb.flatMap {
+    CapacityGoal(gb: $0, final: final, available: report.volume.available)
   }
-  let plan = Planner.propose(report, goal: goal)
-  let planned = plan.reduce(0) { $0 + $1.bytes }
-  let summary: [String: Any] = [
-    "categories": report.categories.map {
-      ["category": $0.category.rawValue, "files": $0.count, "bytes": $0.bytes] as [String: Any]
-    }, "allocatedBytes": report.root.bytes, "logicalBytes": report.root.logical,
-    "files": report.root.files, "skipped": report.skipped,
-    "volumeFreeBytes": report.volume.available,
-    "largestChildren": rows(Array(report.root.children.prefix(20))),
-    "rebuildableCount": report.rebuild.count,
-    "reviewCount": report.candidates.count - report.rebuild.count, "plan": rows(plan),
-    "plannedBytes": planned, "shortfallBytes": max(0, goal - planned),
-  ]
+  guard gb == nil || capacity != nil else { throw AtlasError.invalid("无效的容量") }
   if json {
-    let data = try JSONSerialization.data(
-      withJSONObject: summary, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    let data = try report.summary(goal: capacity, paths: paths)
     FileHandle.standardOutput.write(data)
     print()
   } else {
@@ -68,6 +51,8 @@ do {
       print(sizeText(n.bytes), "\t", paths ? n.path : "项目 \(i+1)")
     }
     print("可重建 \(report.rebuild.count) 项 · 需核对 \(report.candidates.count-report.rebuild.count) 项")
+    let goal = capacity?.required ?? 0
+    let planned = Planner.propose(report, goal: goal).reduce(Int64(0)) { $0 + $1.bytes }
     if goal > 0 { print("建议 \(sizeText(planned)) · 缺口 \(sizeText(max(0,goal-planned)))") }
   }
 } catch {

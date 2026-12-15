@@ -2,9 +2,13 @@ import Darwin
 import Foundation
 
 public enum Planner {
-  public static func propose(_ report: Report, goal: Int64) -> [Node] {
+  public static func propose(
+    _ report: Report, goal: Int64, strategy: Strategy = .fewest, retained: Set<String> = []
+  ) -> [Node] {
     guard goal > 0 else { return [] }
-    let options = report.rebuild
+    let options = report.rebuild.filter {
+      !$0.overlaps(retained) && (strategy != .local || !$0.isDownload)
+    }
     var total: Int64 = 0
     var k = 0
     for item in options where total < goal {
@@ -15,6 +19,25 @@ public enum Planner {
     // A descending prefix gives the minimum count. Improve overshoot with a bounded search.
     var best = Array(options.prefix(k))
     var budget = 20000
+    if strategy == .closest {
+      // Bounded subset search, seeded with the ordinary plan so overshoot never increases.
+      var partial: [Int64: [Int]] = [0: []]
+      for (i, item) in options.prefix(128).enumerated() {
+        for (sum, indices) in partial {
+          let next = sum + item.bytes
+          if next >= goal {
+            if next < total {
+              best = (indices + [i]).map { options[$0] }
+              total = next
+              if next == goal { return best }
+            }
+          } else if partial.count < 1500 && partial[next] == nil {
+            partial[next] = indices + [i]
+          }
+        }
+      }
+      return best
+    }
     guard k <= 32 else { return best }
     func search(_ next: Int, _ chosen: [Node], _ sum: Int64) {
       budget -= 1
@@ -41,6 +64,8 @@ public struct Receipt: Codable, Identifiable, Sendable {
   public enum State: String, Codable, Sendable { case pending, moved, failed, restored, restoring }
   public let id: UUID
   public let date: Date
+  public var batch: UUID?
+  public var measurement: Measurement?
   public let original: String
   public let bytes: Int64
   let identity: Identity
@@ -52,14 +77,35 @@ public struct Receipt: Codable, Identifiable, Sendable {
 
 public struct TrashPlan: Sendable {
   let root: String
+  let target: Int64?
+  let survivors: [String: [[Node]]]
   let rootID: Identity
   let expiry: Date
   let items: [Node]
-  public init(report: Report, selected: Set<String>) throws {
+  public init(
+    report: Report, selected: Set<String>, target: Int64? = nil, retained: Set<String> = [],
+    duplicates: [[Node]] = []
+  ) throws {
+    self.target = target
     items = report.candidates.filter { selected.contains($0.path) }
     guard !items.isEmpty && items.count == selected.count else {
       throw AtlasError.invalid("包含未授权或受保护的项目")
     }
+    guard !items.contains(where: { $0.overlaps(retained) }) else {
+      throw AtlasError.invalid("清单包含已保留的项目")
+    }
+    var keep = [String: [[Node]]]()
+    for group in duplicates where group.contains(where: { $0.overlaps(selected) }) {
+      guard group.contains(where: { !$0.overlaps(selected) && (try? $0.validateContent()) != nil })
+      else {
+        throw AtlasError.invalid("请至少保留一份未变化的副本，或重新查重")
+      }
+      let remaining = group.filter { !$0.overlaps(selected) }
+      for item in items where group.contains(where: { $0.overlaps([item.path]) }) {
+        keep[item.path, default: []].append(remaining)
+      }
+    }
+    survivors = keep
     root = report.root.path
     rootID = report.root.identity
     expiry = report.date.addingTimeInterval(900)
@@ -76,13 +122,16 @@ public struct TrashPlan: Sendable {
   func execute(history: History, move: (URL) throws -> URL?) throws -> [Receipt] {
     guard Date() < expiry else { throw AtlasError.invalid("清单已超过 15 分钟，请重新扫描") }
     var result = [Receipt]()
+    let batch = UUID()
+    let measurement = Measurement(root: root, identity: rootID, target: target)
     for item in items {
       try Task.checkCancellation()
       let url = URL(fileURLWithPath: item.path)
       let parent = url.deletingLastPathComponent().path
       let parentID = try? validateFolder(parent)
       var record = Receipt(
-        id: UUID(), date: Date(), original: item.path, bytes: item.bytes, identity: item.identity,
+        id: UUID(), date: Date(), batch: batch, measurement: measurement, original: item.path,
+        bytes: item.bytes, identity: item.identity,
         parent: parentID ?? rootID, state: .pending, message: "操作中断时请在 Finder 核查")
       try history.save(record)
       var didMove = false
@@ -100,6 +149,11 @@ public struct TrashPlan: Sendable {
         guard Date() < expiry, fresh.fingerprint == item.fingerprint, fresh.risk == item.risk,
           try validateFolder(parent) == parentID, try Identity(fileStat(item.path)) == item.identity
         else { throw AtlasError.invalid("文件或目录已变更，请重新扫描") }
+        for group in survivors[item.path] ?? [] {
+          guard group.contains(where: { (try? $0.validateContent()) != nil }) else {
+            throw AtlasError.invalid("保留副本已变化，请重新查重")
+          }
+        }
         let destination = try move(url)
         didMove = true
         guard let target = destination, try Identity(fileStat(target.path)) == item.identity else {
@@ -114,6 +168,11 @@ public struct TrashPlan: Sendable {
       }
       try history.save(record)
       result.append(record)
+    }
+    let measured = measurement.refreshed()
+    for i in result.indices {
+      result[i].measurement = measured
+      try history.save(result[i])
     }
     return result
   }
@@ -148,4 +207,34 @@ private func validateFolder(_ path: String) throws -> Identity {
   var s = stat()
   guard fstat(fd, &s) == 0 else { throw AtlasError.invalid("无法核对目录") }
   return Identity(s)
+}
+
+public struct Measurement: Codable, Sendable {
+  let root: String
+  let identity: Identity
+  public let target: Int64?
+  public let before: Int64?
+  public let started: Date
+  public var after: Int64?
+  public var checked: Date?
+  public let volume: String?
+  init(root: String, identity: Identity, target: Int64?) {
+    self.root = root
+    self.identity = identity
+    self.target = target
+    started = Date()
+    let first = Self.read(root, identity)
+    volume = first?.name
+    before = first?.available
+  }
+  private static func read(_ path: String, _ id: Identity) -> Volume? {
+    guard (try? validateFolder(path)) == id else { return nil }
+    return try? Volume(URL(fileURLWithPath: path))
+  }
+  func refreshed() -> Self {
+    var copy = self
+    copy.after = Self.read(root, identity)?.available
+    copy.checked = Date()
+    return copy
+  }
 }

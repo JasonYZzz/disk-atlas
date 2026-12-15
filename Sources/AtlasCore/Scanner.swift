@@ -69,6 +69,18 @@ final class Walker {
     self.exclusions = exclusions
     self.progress = progress
   }
+  static func digest(_ s: stat, children: [Node]) -> Data {
+    var h = SHA256()
+    h.update(
+      data: Data(
+        "\(s.st_dev),\(s.st_ino),\(s.st_size),\(s.st_mtimespec.tv_sec),\(s.st_mtimespec.tv_nsec),\(s.st_ctimespec.tv_sec),\(s.st_ctimespec.tv_nsec),\(s.st_mode),\(s.st_nlink)"
+          .utf8))
+    for item in children {
+      h.update(data: Data(item.name.utf8))
+      h.update(data: item.fingerprint)
+    }
+    return Data(h.finalize())
+  }
   func skip(_ path: String, _ why: String) {
     skipped += 1
     if warnings.count < 200 { warnings.append(why + " · " + path) }
@@ -175,19 +187,11 @@ final class Walker {
     let decision = Rules.decide(
       path, children: children, directory: folder, changed: changed,
       safe: (!unsafe && !incomplete && bytes > 0), now: now)
-    var h = SHA256()
-    h.update(
-      data: Data(
-        "\(s.st_dev),\(s.st_ino),\(s.st_size),\(s.st_mtimespec.tv_sec),\(s.st_mtimespec.tv_nsec),\(s.st_ctimespec.tv_sec),\(s.st_ctimespec.tv_nsec),\(s.st_mode),\(s.st_nlink)"
-          .utf8))
-    for item in children {
-      h.update(data: Data(item.name.utf8))
-      h.update(data: item.fingerprint)
-    }
     let node = Node(
       path: path, identity: identity, isDirectory: folder, bytes: bytes, logical: logical,
       files: files, changed: changed, children: children, incomplete: incomplete, risk: decision.0,
-      reason: decision.1, fingerprint: Data(h.finalize()), unsafeDescendant: unsafe || incomplete)
+      reason: decision.1, fingerprint: Self.digest(s, children: children),
+      unsafeDescendant: unsafe || incomplete)
     if !folder {
       let kind = Category(name)
       groups[kind, default: CategorySummary(category: kind)].add(node)

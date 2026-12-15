@@ -7,3 +7,7 @@ dist/
 .taste-skill/
 Disk-Atlas-Preview.zip
 .idea/
+
+# Local product research, contributor notes and prototype archive
+/Development/
+/AGENTS.md

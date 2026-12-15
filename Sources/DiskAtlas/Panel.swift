@@ -6,6 +6,10 @@ struct PanelView: View {
   @Environment(\.dismiss) var dismiss
   @AppStorage("statusItem") var statusItem = false
   let panel: Panel
+  @AppStorage("days") var days = 30
+  @AppStorage("cap") var cap = 64
+  @AppStorage("watchRoot") var watchRoot = ""
+  @AppStorage("watchGB") var watchGB = 20
   @State var confirm = false
   @State var clear = false
   @State var verified = false
@@ -14,6 +18,8 @@ struct PanelView: View {
     case .settings: return "偏好设置"
     case .review: return "清理清单"
     case .detail: return "项目详情"
+    case .compare: return "本地查重"
+    case .export: return "预览匿名报告"
     case .coverage: return "扫描范围"
     }
   }
@@ -30,6 +36,8 @@ struct PanelView: View {
       case .review: review
       case .detail: details
       case .coverage: coverage
+      case .compare: ComparePanel()
+      case .export: ExportPanel()
       }
     }.padding(26).frame(width: 600)
       .background(a.theme.bg).foregroundStyle(a.theme.ink).tint(a.theme.accent)
@@ -41,9 +49,39 @@ struct PanelView: View {
         ForEach(Theme.allCases) { t in Text(t.rawValue).tag(t) }
       }.pickerStyle(.segmented)
       Toggle("在菜单栏显示 Disk Atlas", isOn: $statusItem)
-      Toggle("保存一级目录快照 30 天", isOn: $a.keepHistory)
+      if statusItem {
+        HStack {
+          if let r = a.report {
+            Button("监测当前卷 · " + r.volume.name) {
+              UserDefaults.standard.set(Int(r.root.identity.device), forKey: "watchDevice")
+              watchRoot = r.root.path
+            }
+          }
+          if !watchRoot.isEmpty {
+            Stepper("低于 \(watchGB) GB 提示", value: $watchGB, in: 1...500)
+            Button("停止") { watchRoot = "" }
+          }
+        }
+        if !watchRoot.isEmpty { Text(watchRoot).lineLimit(1).truncationMode(.middle) }
+      }
       HStack {
-        Text("历史仅保存在本机。关闭后不再新建快照。").foregroundStyle(a.theme.muted)
+        Toggle("保存目录快照", isOn: $a.keepHistory)
+        Picker("保留", selection: $days) {
+          ForEach([7, 14, 30], id: \.self) { Text("\($0) 天").tag($0) }
+        }
+        Picker("数据上限", selection: $cap) {
+          ForEach([16, 32, 64], id: \.self) { Text("\($0) MB").tag($0) }
+        }
+      }
+      if !a.retained.isEmpty {
+        Menu("解除项目保留（\(a.retained.count)）") {
+          ForEach(a.retained.sorted(), id: \.self) { path in
+            Button(path) { a.retained.remove(path) }
+          }
+        }
+      }
+      HStack {
+        Text("上限在写入时生效。关闭后不再新建快照。").foregroundStyle(a.theme.muted)
         Spacer()
         Button("清空快照…") { clear = true }
       }
@@ -91,11 +129,30 @@ struct PanelView: View {
   }
   @ViewBuilder var details: some View {
     if let n = a.detail {
-      Text(n.name).font(.title3.bold())
+      HStack {
+        Text(n.name).font(.title3.bold()).lineLimit(1).truncationMode(.middle)
+        Spacer()
+        if !n.isDirectory { PreviewButton(node: n, shortcut: true) }
+      }
       Text(n.path).textSelection(.enabled)
       Text("分配空间 " + sizeText(n.bytes) + "　逻辑大小 " + sizeText(n.logical))
       Text("最近修改 " + n.changed.formatted() + "　·　" + n.risk.name)
       Text(n.reason).foregroundStyle(a.theme.muted)
+      if n.risk == .build {
+        Text(n.evidence)
+        Text("所属项目或位置 · " + n.owner).textSelection(.enabled)
+      }
+      if n.isDirectory {
+        let path = n.risk == .build && [".build", ".next"].contains(n.name) ? n.owner : n.path
+        Toggle(
+          "保留此项目，禁止加入清单",
+          isOn: Binding(
+            get: { a.retained.contains(path) },
+            set: {
+              if $0 { a.retained.insert(path) } else { a.retained.remove(path) }
+            }))
+        Text(path).font(.caption).lineLimit(1).truncationMode(.middle)
+      }
       HStack {
         Button("在 Finder 中显示") { a.show(n) }
         if n.isDirectory && !a.exclusions.contains(n.path) {
@@ -110,7 +167,8 @@ struct PanelView: View {
           Button(a.selected.contains(n.path) ? "移出清单" : "加入清单") {
             a.toggle(n)
             dismiss()
-          }.buttonStyle(AtlasButton(theme: a.theme, primary: true)).disabled(a.stale)
+          }.buttonStyle(AtlasButton(theme: a.theme, primary: true)).disabled(
+            a.stale || n.overlaps(a.retained))
         }
       }
     }
@@ -125,19 +183,31 @@ struct PanelView: View {
         }.buttonStyle(AtlasButton(theme: a.theme, primary: true))
       }
     } else {
-      Text("已选 \(a.selected.count) 项　·　" + sizeText(a.sum)).font(.headline)
+      HStack {
+        Text("已选 \(a.selected.count) 项 · " + sizeText(a.sum)).font(.headline)
+        Spacer()
+        if let r = a.report { Validity(report: r) }
+      }
+      if let capacity = a.capacity {
+        Text("目标可用 " + sizeText(capacity.target) + " · 已选体积不等于已释放空间").foregroundStyle(a.theme.muted)
+      }
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 12) {
           ForEach(a.chosen) { n in
             HStack {
               Text(n.path).textSelection(.enabled)
               Spacer()
+              if !n.isDirectory { PreviewButton(node: n) }
+              Button("定位") { a.show(n) }
               Button("移出") {
                 a.toggle(n)
                 verified = false
               }
             }
-            Text(n.risk.name + "　" + sizeText(n.bytes) + "　" + n.reason).font(.callout)
+            Text(
+              (a.suggested.contains(n.path) ? "按建议加入" : "手动加入") + " · " + sizeText(n.bytes) + " · "
+                + n.changed.formatted())
+            Text(n.risk.name + "　" + n.evidence).font(.callout)
               .foregroundStyle(a.theme.muted)
             Divider()
           }
@@ -147,8 +217,14 @@ struct PanelView: View {
       HStack {
         Text("移入废纸篓后仍占用空间。").foregroundStyle(a.theme.muted)
         Spacer()
-        Button("移入废纸篓…") { confirm = true }.disabled(!verified || a.stale || a.history == nil)
-          .controlSize(.large)
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+          Button("移入废纸篓…") { confirm = true }
+            .disabled(
+              !verified || a.stale || a.history == nil
+                || (a.report?.date.addingTimeInterval(900) ?? .distantPast) <= context.date
+            )
+            .controlSize(.large)
+        }.fixedSize()
       }.alert("确定移入废纸篓？", isPresented: $confirm) {
         Button("移入废纸篓", role: .destructive) { a.move() }
         Button("取消", role: .cancel) {}

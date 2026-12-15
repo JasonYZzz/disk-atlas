@@ -3,32 +3,31 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct AtlasButton: ButtonStyle {
+  @Environment(\.isEnabled) private var enabled
   let theme: Theme
   var primary = false
   func makeBody(configuration: Configuration) -> some View {
-    configuration.label.font(.system(size: 13, weight: .semibold))
+    let radius = theme == .console ? 19 : theme.radius * 0.68
+    configuration.label.font(.system(size: 13, weight: .semibold, design: theme.type))
       .padding(.horizontal, 15).frame(height: 37)
-      .foregroundStyle(primary ? (theme == .mac ? Color.white : Color(hex: 0x112d25)) : theme.ink)
+      .foregroundStyle(primary ? theme.onButton : theme.ink)
       .background(
-        primary ? theme.button : theme.ink.opacity(0.055),
-        in: RoundedRectangle(cornerRadius: theme.radius * 0.68)
+        primary ? theme.button : (theme == .console ? theme.panel : theme.ink.opacity(0.055)),
+        in: RoundedRectangle(cornerRadius: radius)
       )
       .overlay(
-        RoundedRectangle(cornerRadius: theme.radius * 0.68).stroke(
-          theme.line, lineWidth: theme == .pixel ? 2 : 1)
+        RoundedRectangle(cornerRadius: radius).stroke(
+          primary ? Color.clear : theme.line, lineWidth: 1)
       )
-      .opacity(configuration.isPressed ? 0.6 : 1)
+      .opacity(!enabled ? 0.48 : configuration.isPressed ? 0.6 : 1)
   }
 }
 extension View {
   func surface(_ t: Theme) -> some View {
     self.background(t.panel, in: RoundedRectangle(cornerRadius: t.radius))
       .overlay(
-        RoundedRectangle(cornerRadius: t.radius).stroke(t.line, lineWidth: t == .pixel ? 2 : 1)
+        RoundedRectangle(cornerRadius: t.radius).stroke(t.line, lineWidth: 1)
       )
-      .background(
-        RoundedRectangle(cornerRadius: t.radius).fill(t == .pixel ? t.ink : .clear).offset(
-          x: 3, y: 3))
   }
 }
 struct Workspace: View {
@@ -63,7 +62,7 @@ struct Workspace: View {
       }.padding(.horizontal, t == .mac ? 30 : 40)
     }
     .background(t.bg).foregroundStyle(t.ink).tint(t.accent)
-    .font(.system(size: 14, design: t == .pixel ? .monospaced : .default))
+    .font(.system(size: 14, design: t.type))
     .preferredColorScheme(t.dark ? .dark : .light)
     .sheet(item: $a.panel) { panel in PanelView(panel: panel).environmentObject(a) }
     .alert(
@@ -87,10 +86,23 @@ struct Workspace: View {
   }
   var brand: some View {
     HStack(spacing: 8) {
-      Image(systemName: "chart.pie.fill").font(.system(size: 26)).foregroundStyle(t.accent)
-      Text(t == .pixel ? "DISK ATLAS" : "Disk Atlas").font(
-        .system(size: 20, weight: .bold, design: t == .pixel ? .monospaced : .rounded)
-      ).tracking(-0.7)
+      if t == .console {
+        Image(systemName: "gamecontroller.fill").font(.system(size: 30))
+          .foregroundStyle(
+            LinearGradient(
+              stops: [
+                .init(color: t.swatch(0), location: 0.49),
+                .init(color: t.swatch(1), location: 0.51),
+              ], startPoint: .leading, endPoint: .trailing))
+      } else if t == .eclipse {
+        Image(systemName: "sun.haze.fill").font(.system(size: 25)).foregroundStyle(t.accent)
+      } else {
+        Image(systemName: "chart.pie.fill").font(.system(size: 26)).foregroundStyle(t.accent)
+      }
+      Text("Disk Atlas").font(
+        .system(
+          size: t == .eclipse ? 23 : 20, weight: .bold, design: t == .eclipse ? .serif : .rounded)
+      ).tracking(-0.5).fixedSize()
     }
   }
   @ViewBuilder func link(_ p: Page) -> some View {
@@ -102,11 +114,19 @@ struct Workspace: View {
         Text(p.rawValue).lineLimit(1)
         if t == .mac { Spacer() }
       }
+      .fontWeight(a.page == p ? .semibold : .regular)
       .padding(.horizontal, t == .mac ? 12 : 6).padding(.vertical, 10)
       .foregroundStyle(a.page == p ? t.accent : t.muted)
       .background(
         t == .mac && a.page == p ? .white.opacity(0.85) : Color.clear,
-        in: RoundedRectangle(cornerRadius: 9))
+        in: RoundedRectangle(cornerRadius: 9)
+      )
+      .overlay(alignment: .bottom) {
+        if a.page == p && (t == .console || t == .eclipse) {
+          Capsule().fill(t == .console ? t.swatch(0) : t.accent).frame(
+            height: t == .console ? 3 : 1)
+        }
+      }
     }.buttonStyle(.plain).disabled(a.scanning || a.working)
   }
   var sidebar: some View {
@@ -127,7 +147,7 @@ struct Workspace: View {
           endPoint: .bottomTrailing))
   }
   var header: some View {
-    HStack(spacing: 14) {
+    HStack(spacing: 10) {
       if t != .mac {
         brand.padding(.trailing, 12)
         ForEach([Page.overview, .browse, .changes, .clean], id: \.self) { p in link(p) }
@@ -197,16 +217,20 @@ struct Workspace: View {
   }
   var welcome: some View {
     VStack(spacing: 24) {
-      if t == .pixel { Forest().frame(height: 170).surface(t) }
       HStack(spacing: 32) {
-        if t != .pixel {
+        if t == .console {
+          ConsoleVolume(volume: a.disk).frame(maxWidth: 520).padding(10)
+        } else if t == .eclipse {
+          Eclipse(node: nil, volume: a.disk, open: { _ in }, hovered: .constant(nil))
+            .frame(maxWidth: 490, maxHeight: 490)
+        } else {
           VolumeDial(volume: a.disk, theme: t).frame(maxWidth: 460, maxHeight: 450).padding(10)
         }
         VStack(alignment: .leading, spacing: 18) {
           Label(a.disk?.name ?? "本机磁盘", systemImage: "internaldrive").foregroundStyle(t.accent)
             .font(.headline)
-          Text("空间都用在哪儿了？").font(.system(size: 31, weight: .semibold))
-          Text("选择文件夹或将它拖到这里，逐层查看磁盘占用。扫描只读取本机文件的元数据。").foregroundStyle(t.muted).lineSpacing(6)
+          Text("空间都用在哪儿了？").font(.system(size: 31, weight: .semibold, design: t.titleType))
+          Text("选择或拖入文件夹，查看哪些内容最占空间。扫描只读取文件信息，不会移动文件。").foregroundStyle(t.muted).lineSpacing(6)
             .fixedSize(horizontal: false, vertical: true)
           HStack {
             Button {
@@ -245,78 +269,24 @@ struct VolumeDial: View {
     }.aspectRatio(1, contentMode: .fit)
   }
 }
-struct Forest: View {
-  var body: some View {
-    Canvas { ctx, s in
-      let scale = s.height / 72
-      ctx.scaleBy(x: scale, y: scale)
-      let w = Int(s.width / scale) + 1
-      func box(_ c: Int, _ x: Int, _ y: Int, _ width: Int, _ height: Int) {
-        ctx.fill(
-          Path(CGRect(x: x, y: y, width: width, height: height)), with: .color(Color(hex: c)))
-      }
-      for i in 0..<6 {
-        box([0x84CEE4, 0x94D7E9, 0xA9DEEB, 0xBCE6EB, 0xC9E9DD, 0x80CABC][i], 0, i * 12, w, 12)
-      }
-      for y in -9...9 {
-        let r = Int(sqrt(Double(90 - y * y)))
-        box(0xFFF5BA, w * 3 / 4 - r, 17 + y, r * 2, 1)
-      }
-      for i in stride(from: 12, to: w, by: 87) {
-        box(0xfffce6, i, 12 + i % 7, 36, 2)
-        box(0xfffce6, i + 7, 9 + i % 7, 16, 4)
-      }
-      for x in 0..<w {
-        for layer in 0..<3 {
-          let n = Double(x + layer * 41)
-          let wave = sin(n / 14.0) * 6.0 + cos(n / 6.0) * 2.0
-          let y = 28 + layer * 7 + Int(wave)
-          box([0x80BDBE, 0x589C90, 0x347869][layer], x, y, 1, max(0, 54 - y))
-        }
-        if x % 23 == 0 { box(0xB0E9D7, x, 55 + x % 6, 16, 1) }
-        box(0x503B25, x, 65, 1, 8)
-        box(0x9C6032, x, 66, 1, 3 + x % 4)
-        box(0x95C840, x, 63 + x % 2, 1, 3)
-      }
-      for x in stride(from: 5, to: w, by: 19) where x < w / 3 || x > w * 85 / 100 {
-        let h = 15 + x % 25
-        for j in 0..<h {
-          let r = j / 5 + j % 6 / 2
-          box(0x204E3F, x - r, 64 - h + j, r * 2 + 1, 1)
-          box(0x407B52, x - r, 64 - h + j, r + 1, 1)
-        }
-      }
-      let fox = [
-        " #       #    ", " #o#   #o#    ", " #oo###oo#    ", "#ooooooooo#   ", "#oofooofoo#  #",
-        "#oo#ooo#oo# #f#", "#fffo#offf##ff#", " #fffffff#ooo# ", "  #doffodooo#  ",
-        "  #ooooooo##   ", "  ## # # ##    ",
-      ]
-      for (j, row) in fox.enumerated() {
-        for (i, c) in row.enumerated() where c != " " {
-          box(
-            c == "#" ? 0x25342D : c == "f" ? 0xFFFBE5 : 0xEF7E31, w * 6 / 10 + i * 2, 42 + j * 2, 2,
-            2)
-        }
-      }
-    }
-  }
-}
 struct DirectoryTitle: View {
   @EnvironmentObject var a: Atlas
   let node: Node
   var body: some View {
     HStack(spacing: 12) {
-      if !a.trail.isEmpty {
+      if !a.trail.isEmpty && node.path == a.active?.path {
         Button {
           a.trail.removeLast()
           a.query = ""
         } label: {
           Image(systemName: "chevron.left")
-        }.buttonStyle(AtlasButton(theme: a.theme)).help("上级目录")
+        }.buttonStyle(AtlasButton(theme: a.theme)).help("上级目录").keyboardShortcut(
+          "[", modifiers: .command)
       }
       VStack(alignment: .leading, spacing: 5) {
-        Text(node.name).font(.system(size: 25, weight: .semibold)).lineLimit(1).truncationMode(
-          .middle)
+        Text(node.name).font(.system(size: 25, weight: .semibold, design: a.theme.titleType))
+          .lineLimit(1).truncationMode(
+            .middle)
         Text(node.path).font(.caption).foregroundStyle(a.theme.muted).lineLimit(1).truncationMode(
           .middle
         ).textSelection(.enabled)

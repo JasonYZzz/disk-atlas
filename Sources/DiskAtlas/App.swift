@@ -2,35 +2,6 @@ import AppKit
 import AtlasCore
 import SwiftUI
 
-enum Theme: String, CaseIterable, Identifiable {
-  case orbit = "星图"
-  case mac = "macOS"
-  case pixel = "像素森林"
-  var id: Self { self }
-  var dark: Bool { self == .orbit }
-  var bg: Color { Color(hex: dark ? 0x0B1014 : self == .mac ? 0xF5F6F9 : 0xF5EFD7) }
-  var panel: Color { Color(hex: dark ? 0x151E24 : self == .mac ? 0xffffff : 0xfffbe8) }
-  var accent: Color { Color(hex: dark ? 0x7BE8CC : self == .mac ? 0x0075df : 0x286347) }
-  var button: Color { self == .pixel ? Color(hex: 0xFFB445) : accent }
-  var ink: Color { Color(hex: dark ? 0xF0F5F6 : self == .mac ? 0x202126 : 0x26392E) }
-  var muted: Color { Color(hex: dark ? 0x9DAEB8 : self == .mac ? 0x606874 : 0x556349) }
-  var line: Color { ink.opacity(self == .pixel ? 0.8 : 0.11) }
-  var radius: CGFloat { self == .pixel ? 2 : 14 }
-  func swatch(_ index: Int) -> Color {
-    let colors: [Int] =
-      dark
-      ? [0x76EACB, 0x62B5FF, 0xF2BC66, 0xFF8975, 0x9BABC2, 0x81C5B7, 0xEAA9BC, 0x7A94D8]
-      : [0x2285E9, 0xE99B36, 0x4BB994, 0xE36870, 0x8194A5, 0x3766CC, 0xB98863, 0x4799AA]
-    return Color(hex: colors[index % colors.count])
-  }
-}
-extension Color {
-  init(hex: Int) {
-    self.init(
-      red: Double(hex >> 16) / 255, green: Double((hex >> 8) & 255) / 255,
-      blue: Double(hex & 255) / 255)
-  }
-}
 enum Page: String, CaseIterable, Identifiable {
   case overview = "空间总览"
   case browse = "文件浏览"
@@ -49,13 +20,20 @@ enum Page: String, CaseIterable, Identifiable {
   }
 }
 enum Panel: Identifiable {
-  case detail, review, settings, coverage
+  case detail, review, settings, coverage, export, compare
   var id: Self { self }
 }
 @MainActor final class Atlas: ObservableObject {
   @Published var theme =
-    Theme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .orbit
-  { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme") } }
+    Theme.saved(UserDefaults.standard.string(forKey: "theme"))
+  {
+    didSet {
+      #if DEBUG
+        if CommandLine.arguments.contains("--visual-test") { return }
+      #endif
+      UserDefaults.standard.set(theme.rawValue, forKey: "theme")
+    }
+  }
   @Published var page = Page.overview { didSet { query = "" } }
   @Published var panel: Panel?
   @Published var report: Report?
@@ -75,9 +53,27 @@ enum Panel: Identifiable {
   @Published var keepHistory = UserDefaults.standard.object(forKey: "retain") as? Bool ?? true {
     didSet { UserDefaults.standard.set(keepHistory, forKey: "retain") }
   }
+  @Published var deepRoots = Set(UserDefaults.standard.stringArray(forKey: "deepRoots") ?? []) {
+    didSet { UserDefaults.standard.set(Array(deepRoots), forKey: "deepRoots") }
+  }
+  @Published var retained = Set(UserDefaults.standard.stringArray(forKey: "retained") ?? []) {
+    didSet {
+      UserDefaults.standard.set(Array(retained), forKey: "retained")
+      selected = Set(chosen.filter { !$0.overlaps(retained) }.map(\.path))
+    }
+  }
+  @Published var finalGoal = false
+  @Published var strategy = Strategy.fewest
+  @Published var suggested = Set<String>()
+  @Published var duplicates: Comparison?
+  @Published var similar: Comparison?
   @Published var stale = false
   @Published var goal = "25"
   @Published var resultNote = ""
+  var capacity: CapacityGoal? {
+    guard let report else { return nil }
+    return CapacityGoal(gb: goal, final: finalGoal, available: report.volume.available)
+  }
   var active: Node? { trail.last ?? report?.root }
   var chosen: [Node] { report?.candidates.filter { selected.contains($0.path) } ?? [] }
   var sum: Int64 { chosen.reduce(0) { $0 + $1.bytes } }
@@ -86,6 +82,12 @@ enum Panel: Identifiable {
   private var task: Task<Void, Never>?
   let history: History?
   init() {
+    #if DEBUG
+      if CommandLine.arguments.contains("--visual-test") {
+        history = nil
+        return
+      }
+    #endif
     do {
       let dir = try FileManager.default.url(
         for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
@@ -127,6 +129,7 @@ enum Panel: Identifiable {
     progress = nil
     panel = nil
     selected.removeAll()
+    suggested.removeAll()
     let omit = exclusions
     task = Task.detached(priority: .userInitiated) { [weak self] in
       do {
@@ -152,14 +155,20 @@ enum Panel: Identifiable {
     trail = []
     selected = []
     report = r
+    duplicates = nil
+    similar = nil
     stale = false
     detail = nil
     page = after
     snapshots = []
     if keepHistory {
       do {
-        try history?.store(Snapshot(r))
-        snapshots = try history?.snapshots(for: r) ?? []
+        let deep = deepRoots.contains(r.root.path)
+        let defaults = UserDefaults.standard
+        try history?.store(
+          Snapshot(r, deep: deep), days: defaults.object(forKey: "days") as? Int ?? 30,
+          megabytes: defaults.object(forKey: "cap") as? Int ?? 64)
+        snapshots = try history?.snapshots(for: r, deep: deep) ?? []
       } catch { warning = error.localizedDescription }
     }
   }
@@ -179,7 +188,12 @@ enum Panel: Identifiable {
     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: node.path)])
   }
   func toggle(_ n: Node) {
-    if selected.contains(n.path) { selected.remove(n.path) } else { selected.insert(n.path) }
+    if selected.contains(n.path) {
+      selected.remove(n.path)
+      suggested.remove(n.path)
+    } else if !n.overlaps(retained) {
+      selected.insert(n.path)
+    }
   }
   func clear() {
     do {
@@ -190,7 +204,9 @@ enum Panel: Identifiable {
   func move() {
     guard let report, let history, !working, !stale else { return }
     do {
-      let plan = try TrashPlan(report: report, selected: selected)
+      let plan = try TrashPlan(
+        report: report, selected: selected, target: capacity?.target,
+        retained: retained, duplicates: duplicates?.groups ?? [])
       working = true
       panel = nil
       Task {
@@ -201,7 +217,10 @@ enum Panel: Identifiable {
         } catch { warning = error.localizedDescription }
         finishOperation()
       }
-    } catch { warning = error.localizedDescription }
+    } catch {
+      panel = nil
+      warning = error.localizedDescription
+    }
   }
   func restore(_ receipt: Receipt) {
     guard let history, !working else { return }
@@ -227,6 +246,28 @@ enum Panel: Identifiable {
   let a = Atlas()
   var window: NSWindow!
   var status: NSStatusItem?
+  private var monitor: Timer?
+  private var watchPath: String { UserDefaults.standard.string(forKey: "watchRoot") ?? "" }
+  private var watched: Volume? {
+    guard !watchPath.isEmpty else { return nil }
+    let url = URL(fileURLWithPath: watchPath)
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: watchPath),
+      (attrs[.systemNumber] as? NSNumber)?.intValue
+        == UserDefaults.standard.integer(forKey: "watchDevice")
+    else { return nil }
+    return try? Volume(url)
+  }
+  @objc func checkWatch() {
+    let gb = UserDefaults.standard.object(forKey: "watchGB") as? Int ?? 20
+    let low = watched.map { $0.available < Int64(max(1, min(500, gb))) * 1_000_000_000 } ?? false
+    status?.button?.title = low ? " 空间不足" : ""
+    status?.button?.toolTip = low ? "可用空间低于 \(gb) GB" : "Disk Atlas"
+  }
+  @objc func scanWatched() {
+    guard watched != nil, a.panel == nil else { return }
+    show()
+    a.scan(URL(fileURLWithPath: watchPath))
+  }
   static func main() {
     let app = NSApplication.shared
     let delegate = Lifecycle()
@@ -289,15 +330,29 @@ enum Panel: Identifiable {
   @objc func updateStatus() {
     applyAppearance()
     if UserDefaults.standard.bool(forKey: "statusItem") {
-      guard status == nil else { return }
-      let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+      if watchPath.isEmpty {
+        monitor?.invalidate()
+        monitor = nil
+      } else if monitor == nil {
+        monitor = Timer.scheduledTimer(
+          timeInterval: 60, target: self, selector: #selector(checkWatch), userInfo: nil,
+          repeats: true)
+      }
+      guard status == nil else {
+        checkWatch()
+        return
+      }
+      let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
       item.button?.image = NSImage(
         systemSymbolName: "chart.pie.fill", accessibilityDescription: "Disk Atlas")
       let menu = NSMenu()
       menu.delegate = self
       item.menu = menu
       status = item
+      checkWatch()
     } else if let item = status {
+      monitor?.invalidate()
+      monitor = nil
       NSStatusBar.system.removeStatusItem(item)
       status = nil
     }
@@ -306,6 +361,16 @@ enum Panel: Identifiable {
     menu.removeAllItems()
     if let d = try? Volume(FileManager.default.homeDirectoryForCurrentUser) {
       menu.addItem(withTitle: "本机可用 " + sizeText(d.available), action: nil, keyEquivalent: "")
+    }
+    if let volume = watched {
+      menu.addItem(
+        withTitle: volume.name + " 可用 " + sizeText(volume.available), action: nil, keyEquivalent: ""
+      )
+      menu.addItem(
+        withTitle: "扫描监测目录 · " + (watchPath as NSString).lastPathComponent,
+        action: #selector(scanWatched), keyEquivalent: "")
+    } else if !watchPath.isEmpty {
+      menu.addItem(withTitle: "监测卷不可用", action: nil, keyEquivalent: "")
     }
     menu.addItem(withTitle: "打开 Disk Atlas", action: #selector(show), keyEquivalent: "")
     menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
