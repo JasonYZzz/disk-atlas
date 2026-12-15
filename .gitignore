@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+dist/
+.taste-skill/
+Disk-Atlas-Preview.zip
+.idea/

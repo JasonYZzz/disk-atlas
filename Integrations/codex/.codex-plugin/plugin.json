@@ -1,0 +1,6 @@
+{
+  "name": "disk-atlas",
+  "version": "0.1.0",
+  "description": "Read-only local disk usage and capacity planning through the Disk Atlas CLI on macOS.",
+  "skills": "./skills/"
+}

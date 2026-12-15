@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+ <key>CFBundleIdentifier</key><string>io.github.JasonYZzz.DiskAtlas</string>
+ <key>CFBundleName</key><string>Disk Atlas</string>
+ <key>CFBundlePackageType</key><string>APPL</string>
+ <key>CFBundleExecutable</key><string>DiskAtlas</string>
+ <key>CFBundleVersion</key><string>1</string>
+ <key>CFBundleShortVersionString</key><string>0.1.0</string>
+ <key>LSMinimumSystemVersion</key><string>14.0</string>
+ <key>NSPrincipalClass</key><string>NSApplication</string>
+ <key>CFBundleIconFile</key><string>AppIcon</string>
+ <key>NSHighResolutionCapable</key><true/>
+ <key>NSDesktopFolderUsageDescription</key><string>分析你选择的桌面目录并展示文件占用。</string>
+ <key>NSDownloadsFolderUsageDescription</key><string>统计下载文件大小并找出旧安装包。</string>
+ <key>NSDocumentsFolderUsageDescription</key><string>统计所选文稿目录的磁盘占用。</string>
+ <key>NSRemovableVolumesUsageDescription</key><string>统计所选移动磁盘的文件占用。</string>
+</dict>
+</plist>
