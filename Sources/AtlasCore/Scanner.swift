@@ -10,7 +10,8 @@ func fileStat(_ path: String) throws -> stat {
 
 public enum Scanner {
   public static func scan(
-    _ url: URL, excluding: [String] = [], progress: @escaping (ProgressInfo) -> Void = { _ in }
+    _ url: URL, excluding: [String] = [], overview: Bool = false,
+    progress: @escaping (ProgressInfo) -> Void = { _ in }
   ) throws -> Report {
     guard try fileStat(url.path).st_mode & S_IFMT != S_IFLNK else {
       throw AtlasError.invalid("请直接选择真实文件夹")
@@ -26,6 +27,7 @@ public enum Scanner {
     else { throw AtlasError.invalid("所选目录在排除范围内，请在偏好设置调整") }
     let exclusions = resolved.filter { $0.hasPrefix(root == "/" ? "/" : root + "/") }.sorted()
     let walker = Walker(device: s.st_dev, exclusions: exclusions, progress: progress)
+    walker.overview = overview
     let node = try walker.walk(
       path: root, info: s, parent: -1, name: root, depth: 0, restricted: Rules.protectedPath(root))
     var candidates = [Node]()
@@ -43,11 +45,15 @@ public enum Scanner {
       item.largest.sort { $0.bytes > $1.bytes }
       return item
     }
-    return Report(
-      root: node, volume: volume, date: Date(), categories: groups,
+    var report = Report(
+      root: node, volume: (try? Volume(url)) ?? volume, date: Date(), categories: groups,
       candidates: candidates.sorted { $0.bytes > $1.bytes },
       largest: Array(walker.large.sorted { $0.bytes > $1.bytes }.prefix(200)),
       warnings: walker.warnings, skipped: walker.skipped, exclusions: exclusions)
+    report.overview = overview
+    report.omissions = walker.omissions
+    report.hotspots = walker.hotspots.sorted { $0.bytes > $1.bytes }
+    return report
   }
 }
 
@@ -57,6 +63,9 @@ final class Walker {
   let now = Date()
   var seen = Set<Identity>()
   var skipped = 0
+  var overview = false
+  var hotspots = [Node]()
+  var omissions = [String: Int]()
   var warnings = [String]()
   var groups = [Category: CategorySummary]()
   var large = [Node]()
@@ -83,6 +92,8 @@ final class Walker {
   }
   func skip(_ path: String, _ why: String) {
     skipped += 1
+    let kind = ["已排除", "其他卷", "链接或特殊文件", "云端占位项"].contains(why) ? why : "读取失败"
+    omissions[kind, default: 0] += 1
     if warnings.count < 200 { warnings.append(why + " · " + path) }
   }
   func walk(path: String, info s: stat, parent: Int32, name: String, depth: Int, restricted: Bool)
@@ -101,6 +112,8 @@ final class Walker {
     var children = [Node]()
     var bytes: Int64 = 0
     var logical: Int64 = 0
+    var exclusive: Int64? = overview ? nil : 0
+    var stream: UInt64?
     var files = 0
     var unsafe =
       restricted || shared || s.st_uid != getuid()
@@ -160,11 +173,32 @@ final class Walker {
           skip(next, "云端占位项")
           continue
         }
+        // In discovery mode only retain the first level and a bounded list of large folders.
+        if overview && depth > 0 && kind == S_IFREG {
+          count += 1
+          files += 1
+          if child.st_nlink <= 1 || seen.insert(Identity(child)).inserted {
+            let size = max(0, child.st_blocks * 512)
+            bytes += size
+            allocated += size
+            logical += max(0, child.st_size)
+          }
+          changed = max(changed, Date(timeIntervalSince1970: Double(child.st_mtimespec.tv_sec)))
+          if count % 2048 == 0 {
+            progress(ProgressInfo(entries: count, bytes: allocated, current: path))
+          }
+          continue
+        }
         let protect = restricted || Rules.sensitive(n) || (depth < 4 && Rules.protectedPath(next))
         do {
           let node = try walk(
             path: next, info: child, parent: fd, name: n, depth: depth + 1, restricted: protect)
-          children.append(node)
+          if !overview || depth == 0 { children.append(node) }
+          if let known = exclusive, let extra = node.privateBytes {
+            exclusive = known + extra
+          } else {
+            exclusive = nil
+          }
           bytes += node.bytes
           logical += node.logical
           files += node.files
@@ -181,17 +215,35 @@ final class Walker {
         bytes = max(0, s.st_blocks * 512)
         logical = max(0, s.st_size)
         allocated += bytes
+        if !overview && !shared && bytes > 0 {
+          let allocation = Allocation.read(path, info: s)
+          exclusive = allocation?.bytes
+          if let id = allocation?.stream, id > 0 { stream = id }
+        }
       }
     }
     let incomplete = skipped > before
-    let decision = Rules.decide(
-      path, children: children, directory: folder, changed: changed,
-      safe: (!unsafe && !incomplete && bytes > 0), now: now)
+    let decision: (Risk, String) =
+      overview
+      ? (.protected, "快速概览只做分配量统计，请深入扫描后再核对。")
+      : Rules.decide(
+        path, children: children, directory: folder, changed: changed,
+        safe: (!unsafe && !incomplete && bytes > 0), now: now)
     let node = Node(
       path: path, identity: identity, isDirectory: folder, bytes: bytes, logical: logical,
-      files: files, changed: changed, children: children, incomplete: incomplete, risk: decision.0,
-      reason: decision.1, fingerprint: Self.digest(s, children: children),
+      privateBytes: exclusive, streamID: stream, files: files, changed: changed, children: children,
+      incomplete: incomplete, risk: decision.0,
+      reason: incomplete && !overview ? "部分项目已跳过，无法确认目录内所有内容。" : decision.1,
+      fingerprint: overview ? Data() : Self.digest(s, children: children),
       unsafeDescendant: unsafe || incomplete)
+    if overview {
+      if folder && depth > 1 && bytes > 0 && (hotspots.count < 32 || bytes > hotspots.last!.bytes) {
+        hotspots.append(node)
+        hotspots.sort { $0.bytes > $1.bytes }
+        if hotspots.count > 32 { hotspots.removeLast() }
+      }
+      return node
+    }
     if !folder {
       let kind = Category(name)
       groups[kind, default: CategorySummary(category: kind)].add(node)

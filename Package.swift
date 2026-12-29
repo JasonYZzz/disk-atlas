@@ -10,8 +10,10 @@ let package = Package(
   ],
   targets: [
     .target(name: "AtlasCore", linkerSettings: [.linkedLibrary("sqlite3")]),
-    .executableTarget(name: "DiskAtlas", dependencies: ["AtlasCore"]),
+    .target(name: "CrystalRenderer"),
+    .executableTarget(name: "DiskAtlas", dependencies: ["AtlasCore", "CrystalRenderer"]),
     .executableTarget(name: "AtlasCLI", dependencies: ["AtlasCore"]),
     .testTarget(name: "AtlasCoreTests", dependencies: ["AtlasCore"]),
+    .testTarget(name: "CrystalRendererTests", dependencies: ["CrystalRenderer"]),
   ], swiftLanguageModes: [.v5]
 )

@@ -25,6 +25,7 @@ struct Browser: View {
     if key == 1 {
       return list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
+    if key == 3 { return list.sorted { $0.estimate > $1.estimate } }
     if key == 2 { return list.sorted { $0.changed > $1.changed } }
     return list
   }
@@ -32,7 +33,7 @@ struct Browser: View {
     HStack {
       Picker("范围", selection: $all) {
         Text("当前目录").tag(false)
-        Text("全部文件").tag(true)
+        Text(node.path == report.root.path ? "全部文件" : "含子目录").tag(true)
       }.labelsHidden().pickerStyle(.segmented).fixedSize()
       TextField(all ? "文件名或路径" : "筛选当前列表", text: all ? $filter.text : $a.query)
         .textFieldStyle(.roundedBorder).frame(maxWidth: 230)
@@ -41,11 +42,13 @@ struct Browser: View {
           Text("磁盘占用").tag(0)
           Text("名称").tag(1)
           Text("最近修改").tag(2)
+          Text("独占空间").tag(3)
         }
       } label: {
-        Label(["磁盘占用", "名称", "最近修改"][sort], systemImage: "arrow.up.arrow.down")
+        Label(["磁盘占用", "名称", "最近修改", "独占空间"][sort], systemImage: "arrow.up.arrow.down")
       }.menuStyle(.borderlessButton).fixedSize()
       Spacer()
+      Button("扩展名") { a.panel = .types }
       Button("本地查重") { a.panel = .compare }.disabled(a.stale)
       Button("导出摘要") { a.panel = .export }
     }
@@ -98,9 +101,12 @@ struct Browser: View {
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      DirectoryTitle(node: all ? report.root : node)
+      DirectoryTitle(node: node)
       controls
       if all { filters }
+      if all, let ext = filter.fileExtension {
+        Button((ext.isEmpty ? "无扩展名" : "." + ext) + "　× 清除筛选") { filter.fileExtension = nil }
+      }
       let list = entries
       Text(searching ? "正在筛选…" : error.isEmpty ? "匹配 \(list.count) 项" : error)
         .font(.callout).foregroundStyle(a.theme.muted)
@@ -109,7 +115,8 @@ struct Browser: View {
           ForEach(list.prefix(limit)) { n in
             FileRow(
               n: n, navigate: true,
-              selectable: n.risk != .protected && report.candidates.contains { $0.path == n.path })
+              selectable: n.risk != .protected && report.candidates.contains { $0.path == n.path },
+              showsDelete: true)
           }
           if limit < list.count { Button("继续显示") { limit += 200 }.padding() }
         }
@@ -120,8 +127,16 @@ struct Browser: View {
         if CommandLine.arguments.contains("--visual-test") && a.theme == .mac { all = true }
       #endif
     }
+    .onChange(of: a.browseExtension, initial: true) {
+      if let ext = a.browseExtension {
+        filter = SearchFilter()
+        filter.fileExtension = ext
+        all = true
+        a.browseExtension = nil
+      }
+    }
     .onChange(of: all) { limit = 200 }
-    .task(id: Request(all: all, filter: filter, sort: sort, date: report.date)) {
+    .task(id: Request(path: node.path, all: all, filter: filter, sort: sort, date: report.date)) {
       error = ""
       searching = all
       limit = 200
@@ -131,11 +146,12 @@ struct Browser: View {
       let key = sort
       let job = Task.detached(priority: .userInitiated) { () throws -> [Node] in
         try await Task.sleep(for: .milliseconds(150))
-        let list = try input.results(report)
+        let list = try input.results(report, within: node)
         try Task.checkCancellation()
         if key == 1 {
           return list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }
+        if key == 3 { return list.sorted { $0.estimate > $1.estimate } }
         if key == 2 { return list.sorted { $0.changed > $1.changed } }
         return list
       }
@@ -150,6 +166,7 @@ struct Browser: View {
   }
 
   private struct Request: Equatable {
+    let path: String
     let all: Bool
     let filter: SearchFilter
     let sort: Int

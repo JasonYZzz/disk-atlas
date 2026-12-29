@@ -95,6 +95,43 @@ struct Fixture {
   #expect(try Data(contentsOf: source).count == 8192)
   #expect(try f.db.receipts().first?.state == .restored)
 }
+
+@Test func manuallyTrashOrdinaryFileAndFolder() throws {
+  let f = try Fixture()
+  defer { f.cleanup() }
+  let file = try f.file("notes.txt")
+  try f.file("folder/child.data")
+  let report = try f.scan()
+  let fileNode = try #require(report.root.find(file.path))
+  let folderNode = try #require(report.root.find(f.scope.appendingPathComponent("folder").path))
+  #expect(fileNode.risk == .protected)
+  #expect(folderNode.risk == .protected)
+
+  let filePlan = try TrashPlan(report: report, items: [fileNode])
+  let movedFile = try #require(filePlan.execute(history: f.db, move: f.move).first)
+  #expect(movedFile.state == .moved)
+  #expect(!f.fm.fileExists(atPath: file.path))
+
+  let folderPlan = try TrashPlan(report: report, items: [folderNode])
+  let movedFolder = try #require(folderPlan.execute(history: f.db, move: f.move).first)
+  #expect(movedFolder.state == .moved)
+  #expect(!f.fm.fileExists(atPath: folderNode.path))
+}
+
+@Test func manualTrashRejectsRootProtectedAndOverlappingItems() throws {
+  let f = try Fixture()
+  defer { f.cleanup() }
+  try f.file("folder/child.data")
+  try f.file(".ssh/secret.txt")
+  let report = try f.scan()
+  let folder = try #require(report.root.find(f.scope.appendingPathComponent("folder").path))
+  let child = try #require(report.root.find(f.scope.appendingPathComponent("folder/child.data").path))
+  let secret = try #require(report.root.find(f.scope.appendingPathComponent(".ssh/secret.txt").path))
+  #expect(throws: AtlasError.self) { try TrashPlan(report: report, items: [report.root]) }
+  #expect(throws: AtlasError.self) { try TrashPlan(report: report, items: [secret]) }
+  #expect(throws: AtlasError.self) { try TrashPlan(report: report, items: [folder, child]) }
+}
+
 @Test func rejectReplacedFileAndSymlink() throws {
   let f = try Fixture()
   defer { f.cleanup() }

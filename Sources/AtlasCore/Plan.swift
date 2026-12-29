@@ -7,12 +7,12 @@ public enum Planner {
   ) -> [Node] {
     guard goal > 0 else { return [] }
     let options = report.rebuild.filter {
-      !$0.overlaps(retained) && (strategy != .local || !$0.isDownload)
-    }
+      $0.estimate > 0 && !$0.overlaps(retained) && (strategy != .local || !$0.isDownload)
+    }.sorted { $0.estimate > $1.estimate }
     var total: Int64 = 0
     var k = 0
     for item in options where total < goal {
-      total += item.bytes
+      total += item.estimate
       k += 1
     }
     if total < goal || total == goal { return Array(options.prefix(k)) }
@@ -24,7 +24,7 @@ public enum Planner {
       var partial: [Int64: [Int]] = [0: []]
       for (i, item) in options.prefix(128).enumerated() {
         for (sum, indices) in partial {
-          let next = sum + item.bytes
+          let next = sum + item.estimate
           if next >= goal {
             if next < total {
               best = (indices + [i]).map { options[$0] }
@@ -51,8 +51,8 @@ public enum Planner {
       }
       if budget <= 0 || total == goal || sum >= total || next + need > options.count { return }
       for j in next...(options.count - need) {
-        if budget <= 0 || total == goal || sum + options[j].bytes * Int64(need) < goal { break }
-        search(j + 1, chosen + [options[j]], sum + options[j].bytes)
+        if budget <= 0 || total == goal || sum + options[j].estimate * Int64(need) < goal { break }
+        search(j + 1, chosen + [options[j]], sum + options[j].estimate)
       }
     }
     search(0, [], 0)
@@ -61,7 +61,9 @@ public enum Planner {
 }
 
 public struct Receipt: Codable, Identifiable, Sendable {
-  public enum State: String, Codable, Sendable { case pending, moved, failed, restored, restoring }
+  public enum State: String, Codable, Sendable {
+    case pending, moved, failed, restored, restoring, shared, maintained, archived
+  }
   public let id: UUID
   public let date: Date
   public var batch: UUID?
@@ -86,10 +88,50 @@ public struct TrashPlan: Sendable {
     report: Report, selected: Set<String>, target: Int64? = nil, retained: Set<String> = [],
     duplicates: [[Node]] = []
   ) throws {
-    self.target = target
-    items = report.candidates.filter { selected.contains($0.path) }
-    guard !items.isEmpty && items.count == selected.count else {
+    let requested = report.candidates.filter { selected.contains($0.path) }
+    guard !requested.isEmpty && requested.count == selected.count else {
       throw AtlasError.invalid("包含未授权或受保护的项目")
+    }
+    try self.init(
+      report: report, items: requested, target: target, retained: retained, duplicates: duplicates)
+  }
+
+  /// Creates a trash plan for a manually selected item from the current scan.
+  /// Manual deletion accepts ordinary files and folders in addition to cleanup candidates,
+  /// while retaining the scanner's protection checks for links, shared files, and sensitive data.
+  public init(
+    report: Report, items requested: [Node], target: Int64? = nil, retained: Set<String> = [],
+    duplicates: [[Node]] = []
+  ) throws {
+    self.target = target
+    let unique = Dictionary(requested.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+    items = Array(unique.values).sorted { $0.path < $1.path }
+    guard !items.isEmpty else {
+      throw AtlasError.invalid("请选择要移入废纸篓的项目")
+    }
+    guard !report.overview else {
+      throw AtlasError.invalid("快速概览只支持查看，请先深入扫描后再删除")
+    }
+    guard items.allSatisfy({ item in
+      item.path != report.root.path
+        && item.path.hasPrefix(report.root.path == "/" ? "/" : report.root.path + "/")
+        && report.root.find(item.path)?.identity == item.identity
+    }) else {
+      throw AtlasError.invalid("只能删除当前扫描范围内的文件或文件夹，不能删除扫描根目录")
+    }
+    guard items.count == requested.count else {
+      throw AtlasError.invalid("清单包含重复项目")
+    }
+    let selected = Set(items.map { $0.path })
+    for (index, item) in items.enumerated() {
+      guard !item.incomplete, !item.unsafeDescendant, !Rules.protectedPath(item.path) else {
+        throw AtlasError.invalid("项目包含受保护、共享或未完整读取的内容，无法安全移入废纸篓")
+      }
+      if index + 1 < items.count {
+        for other in items[(index + 1)..<items.count] where item.overlaps([other.path]) {
+          throw AtlasError.invalid("请只选择父目录或其中的项目，不能同时选择重叠项目")
+        }
+      }
     }
     guard !items.contains(where: { $0.overlaps(retained) }) else {
       throw AtlasError.invalid("清单包含已保留的项目")

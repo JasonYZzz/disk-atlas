@@ -52,18 +52,22 @@ public struct SearchFilter: Codable, Equatable, Sendable {
   public var risk: Risk?
   public var minMB = ""
   public var days = 0
+  public var fileExtension: String?
   public init() {}
-  public func results(_ report: Report, now: Date = Date()) throws -> [Node] {
+  public func results(_ report: Report, now: Date = Date(), within directory: Node? = nil) throws
+    -> [Node]
+  {
     guard let min = Double(minMB.isEmpty ? "0" : minMB), min >= 0, min < 1e11 else {
       throw AtlasError.invalid("最小容量需要填写有效的非负数")
     }
     let before = now.addingTimeInterval(-Double(days) * 86400)
     var matches = [Node]()
-    try report.root.visit { n in
+    try (directory ?? report.root).visit { n in
       try Task.checkCancellation()
       guard !n.isDirectory, Double(n.bytes) >= min * 1e6,
         days == 0 || n.changed < before, risk == nil || n.risk == risk,
         text.isEmpty || n.path.localizedCaseInsensitiveContains(text),
+        fileExtension == nil || (n.name as NSString).pathExtension.lowercased() == fileExtension,
         kind == nil || Category(n.name) == kind
       else { return }
       matches.append(n)
@@ -80,6 +84,7 @@ extension Report {
     func rows(_ list: [Node]) -> [[String: Any]] {
       list.enumerated().map { i, node in
         [
+          "privateBytes": node.privateBytes as Any? ?? NSNull(),
           "name": paths ? node.path : "item-\(i+1)", "allocatedBytes": node.bytes,
           "logicalBytes": node.logical, "files": node.files, "partial": node.incomplete,
           "policy": node.risk.name, "reason": node.evidence,
@@ -88,8 +93,11 @@ extension Report {
     }
     let required = goal?.required ?? 0
     let plan = Planner.propose(self, goal: required, strategy: strategy, retained: retained)
-    let planned = plan.reduce(Int64(0)) { $0 + $1.bytes }
+    let planned = plan.reduce(Int64(0)) { $0 + $1.estimate }
     let data: [String: Any] = [
+      "privateBytes": root.privateBytes as Any? ?? NSNull(), "overview": overview,
+      "plannedAllocatedBytes": plan.reduce(Int64(0)) { $0 + $1.bytes },
+      "omissions": omissions, "hotspots": rows(hotspots),
       "categories": categories.map {
         ["category": $0.category.rawValue, "files": $0.count, "bytes": $0.bytes] as [String: Any]
       }, "allocatedBytes": root.bytes, "logicalBytes": root.logical,

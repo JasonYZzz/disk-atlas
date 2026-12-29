@@ -7,6 +7,9 @@ public enum Category: String, CaseIterable, Codable, Sendable {
   case archive = "压缩包与安装包"
   case document = "文稿"
   case development = "代码与构建"
+  case model = "三维模型与场景"
+  case machineLearning = "AI 模型与权重"
+  case binary = "二进制与数值数据"
   case other = "其他"
   init(_ name: String) {
     let ext = (name as NSString).pathExtension.lowercased()
@@ -23,6 +26,11 @@ public enum Category: String, CaseIterable, Codable, Sendable {
     case "swift", "m", "h", "c", "cpp", "js", "jsx", "ts", "tsx", "py", "rs", "go", "java", "class",
       "rb", "o", "a", "dylib", "so", "wasm", "jar", "html", "css", "sh", "php":
       self = .development
+    case "glb", "gltf", "blend", "blend1", "fbx", "obj", "usdz", "usd", "usdc", "dae", "abc":
+      self = .model
+    case "safetensors", "gguf", "ggml", "onnx", "mlmodel", "mlpackage", "ckpt", "pth", "pt":
+      self = .machineLearning
+    case "bin", "npz", "npy", "parquet", "bones", "cloth", "seam": self = .binary
     default: self = .other
     }
   }

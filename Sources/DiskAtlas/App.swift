@@ -1,6 +1,7 @@
 import AppKit
 import AtlasCore
 import SwiftUI
+import UserNotifications
 
 enum Page: String, CaseIterable, Identifiable {
   case overview = "空间总览"
@@ -20,10 +21,11 @@ enum Page: String, CaseIterable, Identifiable {
   }
 }
 enum Panel: Identifiable {
-  case detail, review, settings, coverage, export, compare
+  case detail, review, settings, about, coverage, export, compare, maintenance, types, ai
   var id: Self { self }
 }
 @MainActor final class Atlas: ObservableObject {
+  let updates = Updates()
   @Published var theme =
     Theme.saved(UserDefaults.standard.string(forKey: "theme"))
   {
@@ -41,6 +43,12 @@ enum Panel: Identifiable {
   @Published var detail: Node?
   @Published var query = ""
   @Published var selected = Set<String>()
+  @Published var pendingDelete: Node?
+  @Published var browseExtension: String?
+  @Published var summaryScan = false
+  @Published var liveVolume: Volume?
+  @Published var discovery: Report?
+  @Published var discoverySnapshots = [Snapshot]()
   @Published var snapshots = [Snapshot]()
   @Published var receipts = [Receipt]()
   @Published var progress: ProgressInfo?
@@ -66,22 +74,39 @@ enum Panel: Identifiable {
   @Published var strategy = Strategy.fewest
   @Published var suggested = Set<String>()
   @Published var duplicates: Comparison?
+  var verifiedGroups = [String: [[Node]]]()
   @Published var similar: Comparison?
   @Published var stale = false
   @Published var goal = "25"
   @Published var resultNote = ""
   var capacity: CapacityGoal? {
     guard let report else { return nil }
-    return CapacityGoal(gb: goal, final: finalGoal, available: report.volume.available)
+    return CapacityGoal(
+      gb: goal, final: finalGoal, available: liveVolume?.available ?? report.volume.available)
   }
   var active: Node? { trail.last ?? report?.root }
   var chosen: [Node] { report?.candidates.filter { selected.contains($0.path) } ?? [] }
   var sum: Int64 { chosen.reduce(0) { $0 + $1.bytes } }
-  var disk: Volume? { report?.volume ?? initialVolume }
-  private let initialVolume = try? Volume(FileManager.default.homeDirectoryForCurrentUser)
+  var estimate: Int64 { chosen.reduce(0) { $0 + $1.estimate } }
+  var disk: Volume? { liveVolume ?? report?.volume }
+  func refreshVolume() {
+    let url =
+      report.map { URL(fileURLWithPath: $0.root.path) }
+      ?? FileManager.default.homeDirectoryForCurrentUser
+    liveVolume = try? Volume(url)
+  }
+  func discover() {
+    guard panel == nil else { return }
+    scan(FileManager.default.homeDirectoryForCurrentUser, overview: true)
+  }
+  func goBackToDiscovery() {
+    guard let discovery, !scanning, !working else { return }
+    complete(discovery, after: .overview, returning: true)
+  }
   private var task: Task<Void, Never>?
   let history: History?
   init() {
+    liveVolume = try? Volume(FileManager.default.homeDirectoryForCurrentUser)
     #if DEBUG
       if CommandLine.arguments.contains("--visual-test") {
         history = nil
@@ -120,11 +145,14 @@ enum Panel: Identifiable {
     }
   }
   func invalidate() {
+    discovery = nil
+    discoverySnapshots = []
     stale = report != nil
     selected.removeAll()
   }
-  func scan(_ url: URL, after: Page = .overview) {
+  func scan(_ url: URL, after: Page = .overview, overview: Bool = false) {
     guard !working && !scanning else { return }
+    summaryScan = overview
     scanning = true
     progress = nil
     panel = nil
@@ -133,7 +161,7 @@ enum Panel: Identifiable {
     let omit = exclusions
     task = Task.detached(priority: .userInitiated) { [weak self] in
       do {
-        let r = try Scanner.scan(url, excluding: omit) { [weak self] info in
+        let r = try Scanner.scan(url, excluding: omit, overview: overview) { [weak self] info in
           Task { @MainActor in self?.progress = info }
         }
         try Task.checkCancellation()
@@ -148,28 +176,40 @@ enum Panel: Identifiable {
     progress = nil
     if !(error is CancellationError) { warning = error.localizedDescription }
   }
-  func complete(_ r: Report, after: Page) {
+  func complete(_ r: Report, after: Page, returning: Bool = false) {
     scanning = false
     task = nil
     progress = nil
     trail = []
     selected = []
     report = r
+    liveVolume = r.volume
+    refreshVolume()
+    browseExtension = nil
     duplicates = nil
+    verifiedGroups.removeAll()
     similar = nil
     stale = false
     detail = nil
     page = after
     snapshots = []
+    if returning {
+      if keepHistory { snapshots = discoverySnapshots }
+      return
+    }
     if keepHistory {
       do {
-        let deep = deepRoots.contains(r.root.path)
+        let deep = !r.overview && deepRoots.contains(r.root.path)
         let defaults = UserDefaults.standard
         try history?.store(
           Snapshot(r, deep: deep), days: defaults.object(forKey: "days") as? Int ?? 30,
           megabytes: defaults.object(forKey: "cap") as? Int ?? 64)
         snapshots = try history?.snapshots(for: r, deep: deep) ?? []
       } catch { warning = error.localizedDescription }
+    }
+    if r.overview {
+      discovery = r
+      discoverySnapshots = snapshots
     }
   }
   func open(_ node: Node) {
@@ -187,6 +227,38 @@ enum Panel: Identifiable {
   func show(_ node: Node) {
     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: node.path)])
   }
+  func canDelete(_ node: Node) -> Bool {
+    guard let report, let _ = history, !report.overview, !stale, !working,
+      node.path != report.root.path, node.path.hasPrefix(report.root.path == "/" ? "/" : report.root.path + "/"),
+      !node.overlaps(retained) else { return false }
+    return node.canMoveToTrash
+  }
+  func requestDelete(_ node: Node) {
+    guard canDelete(node) else {
+      warning = "此项目包含受保护、共享或未完整读取的内容，请重新扫描或在 Finder 中核对。"
+      return
+    }
+    pendingDelete = node
+  }
+  func trash(_ node: Node) {
+    guard let report, let history, !working, !scanning, !stale else { return }
+    do {
+      let plan = try TrashPlan(report: report, items: [node])
+      working = true
+      pendingDelete = nil
+      Task {
+        do {
+          let results = try await Task.detached { try plan.execute(history: history) }.value
+          let moved = results.filter { $0.state == .moved }.count
+          resultNote = moved == 1 ? "已移入废纸篓，仍占用磁盘空间。可在操作记录中恢复。" : "项目未移动，请查看操作记录。"
+        } catch { warning = error.localizedDescription }
+        finishOperation()
+      }
+    } catch {
+      pendingDelete = nil
+      warning = error.localizedDescription
+    }
+  }
   func toggle(_ n: Node) {
     if selected.contains(n.path) {
       selected.remove(n.path)
@@ -198,6 +270,7 @@ enum Panel: Identifiable {
   func clear() {
     do {
       try history?.clearSnapshots()
+      discoverySnapshots = []
       snapshots = []
     } catch { warning = error.localizedDescription }
   }
@@ -206,7 +279,7 @@ enum Panel: Identifiable {
     do {
       let plan = try TrashPlan(
         report: report, selected: selected, target: capacity?.target,
-        retained: retained, duplicates: duplicates?.groups ?? [])
+        retained: retained, duplicates: verifiedGroups.values.flatMap { $0 })
       working = true
       panel = nil
       Task {
@@ -233,6 +306,32 @@ enum Panel: Identifiable {
       finishOperation()
     }
   }
+  func perform(
+    label: String, state: Receipt.State, item: Node? = nil,
+    operation: @escaping @Sendable () throws -> String
+  ) {
+    guard let r = report, let history, !working, !scanning else { return }
+    working = true
+    panel = nil
+    Task {
+      do {
+        try await Task.detached {
+          try history.record(
+            root: r.root, item: item ?? r.root, label: label, state: state,
+            operation: operation)
+        }.value
+        resultNote = "已完成操作，可在下方复测可用空间。"
+      } catch {
+        resultNote = error.localizedDescription
+        warning = resultNote
+      }
+      working = false
+      loadReceipts()
+      invalidate()
+      refreshVolume()
+      page = .history
+    }
+  }
   func finishOperation() {
     working = false
     loadReceipts()
@@ -247,6 +346,10 @@ enum Panel: Identifiable {
   var window: NSWindow!
   var status: NSStatusItem?
   private var monitor: Timer?
+  private var tracking: Task<Void, Never>?
+  private var lastCheck = Date.distantPast
+  private var trackingPath = ""
+  private var growth = ""
   private var watchPath: String { UserDefaults.standard.string(forKey: "watchRoot") ?? "" }
   private var watched: Volume? {
     guard !watchPath.isEmpty else { return nil }
@@ -257,7 +360,65 @@ enum Panel: Identifiable {
     else { return nil }
     return try? Volume(url)
   }
+  private func checkGrowth() {
+    let path = watchPath
+    let defaults = UserDefaults.standard
+    guard defaults.bool(forKey: "statusItem"), defaults.bool(forKey: "trackGrowth"),
+      a.keepHistory, !path.isEmpty, let history = a.history
+    else {
+      stopGrowth()
+      return
+    }
+    if trackingPath != path {
+      stopGrowth()
+      trackingPath = path
+    }
+    guard tracking == nil, Date().timeIntervalSince(lastCheck) >= 1800, watched != nil,
+      !a.scanning, !a.working
+    else { return }
+    lastCheck = Date()
+    let omit = a.exclusions
+    let work = Task.detached(priority: .background) {
+      try Scanner.scan(URL(fileURLWithPath: path), excluding: omit, overview: true)
+    }
+    tracking = Task {
+      defer { if !Task.isCancelled { tracking = nil } }
+      do {
+        let r = try await withTaskCancellationHandler(
+          operation: { try await work.value },
+          onCancel: { work.cancel() })
+        try Task.checkCancellation()
+        guard a.keepHistory, a.exclusions == omit, watchPath == path,
+          defaults.bool(forKey: "trackGrowth"), defaults.bool(forKey: "statusItem"),
+          Int(r.root.identity.device) == defaults.integer(forKey: "watchDevice")
+        else { return }
+        let now = Snapshot(r)
+        let old = try history.snapshots(for: r).first
+        try history.store(
+          now, days: defaults.object(forKey: "days") as? Int ?? 30,
+          megabytes: defaults.object(forKey: "cap") as? Int ?? 64)
+        if let old {
+          if let largest = now.changes(since: old).first(where: { $0.change > 0 }) {
+            growth = "增长最多 · " + largest.name + " +" + sizeText(largest.change)
+          } else {
+            growth = "可比较项目中未发现增长"
+          }
+          if now.partial || old.partial { growth += "（部分覆盖）" }
+        } else {
+          growth = "已记录增长基线"
+        }
+      } catch { if !Task.isCancelled { growth = "目录统计暂不可用" } }
+    }
+  }
+  private func stopGrowth() {
+    tracking?.cancel()
+    tracking = nil
+    trackingPath = ""
+    lastCheck = .distantPast
+    growth = ""
+  }
   @objc func checkWatch() {
+    checkGrowth()
     let gb = UserDefaults.standard.object(forKey: "watchGB") as? Int ?? 20
     let low = watched.map { $0.available < Int64(max(1, min(500, gb))) * 1_000_000_000 } ?? false
     status?.button?.title = low ? " 空间不足" : ""
@@ -295,6 +456,9 @@ enum Panel: Identifiable {
       return child
     }
     let app = submenu("Disk Atlas")
+    app.addItem(withTitle: "关于 Disk Atlas", action: #selector(about), keyEquivalent: "")
+    app.addItem(withTitle: "检查更新…", action: #selector(checkUpdates), keyEquivalent: "")
+    app.addItem(.separator())
     app.addItem(withTitle: "偏好设置…", action: #selector(settings), keyEquivalent: ",")
     app.addItem(.separator())
     app.addItem(
@@ -303,6 +467,7 @@ enum Panel: Identifiable {
       withTitle: "退出 Disk Atlas", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
     )
     let file = submenu("文件")
+    file.addItem(withTitle: "分析主目录", action: #selector(discover), keyEquivalent: "d")
     file.addItem(withTitle: "选择文件夹…", action: #selector(choose), keyEquivalent: "o")
     file.addItem(withTitle: "重新扫描", action: #selector(refresh), keyEquivalent: "r")
     file.addItem(
@@ -322,6 +487,10 @@ enum Panel: Identifiable {
     )
     updateStatus()
     show()
+    if Bundle.main.bundleIdentifier == "io.github.JasonYZzz.DiskAtlas" {
+      UNUserNotificationCenter.current().delegate = self
+      a.updates.schedule()
+    }
     startPreview(a)
   }
   func applyAppearance() {
@@ -331,6 +500,7 @@ enum Panel: Identifiable {
     applyAppearance()
     if UserDefaults.standard.bool(forKey: "statusItem") {
       if watchPath.isEmpty {
+        stopGrowth()
         monitor?.invalidate()
         monitor = nil
       } else if monitor == nil {
@@ -351,6 +521,7 @@ enum Panel: Identifiable {
       status = item
       checkWatch()
     } else if let item = status {
+      stopGrowth()
       monitor?.invalidate()
       monitor = nil
       NSStatusBar.system.removeStatusItem(item)
@@ -363,6 +534,7 @@ enum Panel: Identifiable {
       menu.addItem(withTitle: "本机可用 " + sizeText(d.available), action: nil, keyEquivalent: "")
     }
     if let volume = watched {
+      if !growth.isEmpty { menu.addItem(withTitle: growth, action: nil, keyEquivalent: "") }
       menu.addItem(
         withTitle: volume.name + " 可用 " + sizeText(volume.available), action: nil, keyEquivalent: ""
       )
@@ -384,8 +556,23 @@ enum Panel: Identifiable {
     show()
     a.selectFolder()
   }
+  func applicationDidBecomeActive(_ notification: Notification) { a.refreshVolume() }
+  @objc func discover() { a.discover() }
   @objc func refresh() {
-    if let r = a.report, a.panel == nil { a.scan(URL(fileURLWithPath: r.root.path)) }
+    if let r = a.report, a.panel == nil {
+      a.scan(URL(fileURLWithPath: r.root.path), after: a.page, overview: r.overview)
+    } else {
+      a.refreshVolume()
+    }
+  }
+  @objc func about() {
+    guard a.panel == nil || a.panel == .settings || a.panel == .about else { return }
+    show()
+    a.panel = .about
+  }
+  @objc func checkUpdates() {
+    about()
+    if a.panel == .about { a.updates.check(manual: true) }
   }
   @objc func settings() {
     guard !a.scanning && !a.working && a.panel == nil else { return }

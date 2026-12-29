@@ -47,6 +47,10 @@ public struct Node: Sendable, Identifiable {
   public let isDirectory: Bool
   public let bytes: Int64
   public let logical: Int64
+  public let privateBytes: Int64?
+  let streamID: UInt64?
+  public var estimate: Int64 { privateBytes ?? 0 }
+  public var privateText: String { privateBytes.map(sizeText) ?? "未知" }
   public let files: Int
   public let changed: Date
   public let children: [Node]
@@ -55,6 +59,9 @@ public struct Node: Sendable, Identifiable {
   public let reason: String
   let fingerprint: Data
   let unsafeDescendant: Bool
+  /// A scan-level safety signal for the manual trash action. The final decision is
+  /// revalidated by TrashPlan immediately before the item moves.
+  public var canMoveToTrash: Bool { !incomplete && !unsafeDescendant }
   public func find(_ target: String) -> Node? {
     if target == path { return self }
     guard target.hasPrefix(path == "/" ? "/" : path + "/") else { return nil }
@@ -89,12 +96,15 @@ public struct Report: Sendable {
   public let warnings: [String]
   public let skipped: Int
   public let exclusions: [String]
+  public internal(set) var overview = false
+  public internal(set) var hotspots: [Node] = []
+  public internal(set) var omissions: [String: Int] = [:]
   public var rebuild: [Node] { candidates.filter { $0.risk == .build } }
   public var scope: String {
     ([
       root.path, String(root.identity.device), String(root.identity.inode),
       String(root.identity.birth),
-    ] + exclusions).joined(separator: "\u{0}")
+    ] + (overview ? ["快速概览"] : []) + exclusions).joined(separator: "\u{0}")
   }
 }
 public struct ProgressInfo: Sendable {

@@ -11,52 +11,68 @@ struct AtlasButton: ButtonStyle {
     configuration.label.font(.system(size: 13, weight: .semibold, design: theme.type))
       .padding(.horizontal, 15).frame(height: 37)
       .foregroundStyle(primary ? theme.onButton : theme.ink)
-      .background(
-        primary ? theme.button : (theme == .console ? theme.panel : theme.ink.opacity(0.055)),
-        in: RoundedRectangle(cornerRadius: radius)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: radius).stroke(
-          primary ? Color.clear : theme.line, lineWidth: 1)
-      )
+      .background {
+        if theme == .crystal {
+          CrystalSurface(isButton: true, primary: primary)
+        } else {
+          let shape = RoundedRectangle(cornerRadius: radius)
+          shape.fill(
+            primary ? theme.button : (theme == .console ? theme.panel : theme.ink.opacity(0.055))
+          )
+          .overlay(shape.stroke(primary ? Color.clear : theme.line, lineWidth: 1))
+        }
+      }
       .opacity(!enabled ? 0.48 : configuration.isPressed ? 0.6 : 1)
   }
 }
 extension View {
-  func surface(_ t: Theme) -> some View {
-    self.background(t.panel, in: RoundedRectangle(cornerRadius: t.radius))
-      .overlay(
-        RoundedRectangle(cornerRadius: t.radius).stroke(t.line, lineWidth: 1)
-      )
+  @ViewBuilder func surface(_ t: Theme) -> some View {
+    if t == .crystal {
+      background { CrystalSurface() }
+    } else {
+      self.background(t.panel, in: RoundedRectangle(cornerRadius: t.radius))
+        .overlay(
+          RoundedRectangle(cornerRadius: t.radius).stroke(t.line, lineWidth: 1)
+        )
+    }
   }
 }
 struct Workspace: View {
   @EnvironmentObject var a: Atlas
   @State private var targeted = false
+  @State private var highlighted: Page?
   var t: Theme { a.theme }
   var body: some View {
     HStack(spacing: 0) {
       if t == .mac { sidebar }
       VStack(spacing: 0) {
         header
+        UpdateReminder(updates: a.updates, theme: t)
         if a.working || a.scanning {
           busy
         } else if a.page == .history {
           HistoryPage()
         } else if let r = a.report, let node = a.active {
           if a.stale {
-            Text("结果已过期。请重新扫描后再制定清理计划。").padding(8).frame(maxWidth: .infinity).background(
+            Button("结果已过期 · 重新扫描") {
+              a.scan(URL(fileURLWithPath: r.root.path), overview: r.overview)
+            }
+            .padding(8).frame(maxWidth: .infinity).background(
               .orange.opacity(0.22))
           }
-          switch a.page {
-          case .overview: Overview(report: r, node: node)
-          case .browse: Browser(report: r, node: node)
-          case .changes: Changes(report: r)
-          case .clean: Cleanup(report: r)
-          case .history: EmptyView()
+          if r.overview && a.page != .changes {
+            Discovery(report: r)
+          } else {
+            switch a.page {
+            case .overview: Overview(report: r, node: node)
+            case .browse: Browser(report: r, node: node)
+            case .changes: Changes(report: r)
+            case .clean: Cleanup(report: r)
+            case .history: EmptyView()
+            }
           }
         } else {
-          welcome
+          if t == .crystal { CrystalWelcome() } else { welcome }
         }
         footer
       }.padding(.horizontal, t == .mac ? 30 : 40)
@@ -73,6 +89,21 @@ struct Workspace: View {
     } message: {
       Text(a.warning ?? "")
     }
+    .alert(
+      "移入废纸篓？",
+      isPresented: Binding(get: { a.pendingDelete != nil }, set: { if !$0 { a.pendingDelete = nil } })
+    ) {
+      Button("移入废纸篓", role: .destructive) {
+        if let item = a.pendingDelete { a.trash(item) }
+      }
+      Button("取消", role: .cancel) { a.pendingDelete = nil }
+    } message: {
+      if let item = a.pendingDelete {
+        Text("将移入废纸篓，仍可在操作记录中恢复。" + "\n" + item.name + " · " + sizeText(item.bytes))
+      } else {
+        Text("")
+      }
+    }
     .overlay { if targeted { RoundedRectangle(cornerRadius: 16).stroke(t.accent, lineWidth: 4) } }
     .dropDestination(for: URL.self) { urls, _ in
       guard let u = urls.first, u.isFileURL, u.hasDirectoryPath, !a.scanning, !a.working else {
@@ -86,7 +117,9 @@ struct Workspace: View {
   }
   var brand: some View {
     HStack(spacing: 8) {
-      if t == .console {
+      if t == .crystal {
+        CrystalMark()
+      } else if t == .console {
         Image(systemName: "gamecontroller.fill").font(.system(size: 30))
           .foregroundStyle(
             LinearGradient(
@@ -115,19 +148,35 @@ struct Workspace: View {
         if t == .mac { Spacer() }
       }
       .fontWeight(a.page == p ? .semibold : .regular)
-      .padding(.horizontal, t == .mac ? 12 : 6).padding(.vertical, 10)
-      .foregroundStyle(a.page == p ? t.accent : t.muted)
+      .padding(.horizontal, t == .mac || t == .crystal ? 12 : 6).padding(.vertical, 10)
+      .foregroundStyle(a.page == p ? (t == .crystal ? t.ink : t.accent) : t.muted)
       .background(
         t == .mac && a.page == p ? .white.opacity(0.85) : Color.clear,
         in: RoundedRectangle(cornerRadius: 9)
       )
+      .background {
+        if t == .crystal {
+          if a.page == p {
+            Capsule().fill(t.ink.opacity(0.075))
+          } else if highlighted == p {
+            Capsule().fill(t.ink.opacity(0.04))
+          }
+        }
+      }
       .overlay(alignment: .bottom) {
         if a.page == p && (t == .console || t == .eclipse) {
           Capsule().fill(t == .console ? t.swatch(0) : t.accent).frame(
             height: t == .console ? 3 : 1)
         }
       }
-    }.buttonStyle(.plain).disabled(a.scanning || a.working)
+    }.buttonStyle(.plain).disabled(
+      a.scanning || a.working || (a.report?.overview == true && (p == .browse || p == .clean))
+    )
+    .onHover { inside in
+      if t == .crystal {
+        if inside { highlighted = p } else if highlighted == p { highlighted = nil }
+      }
+    }
   }
   var sidebar: some View {
     VStack(alignment: .leading, spacing: 5) {
@@ -164,6 +213,13 @@ struct Workspace: View {
       }
       .menuStyle(.borderlessButton).fixedSize().help("切换主题")
       Button {
+        a.panel = .ai
+      } label: {
+        Label("AI 解释", systemImage: "sparkles")
+      }.buttonStyle(AtlasButton(theme: t)).disabled(
+        a.report == nil || a.report?.overview == true || a.working || a.scanning
+      )
+      Button {
         a.panel = .review
       } label: {
         Label(a.selected.isEmpty ? "清理清单" : "清单 · \(a.selected.count)", systemImage: "checklist")
@@ -181,6 +237,11 @@ struct Workspace: View {
         )
       }
       Spacer()
+      if a.report != nil && a.report?.overview == false {
+        Button(a.discovery == nil ? "分析主目录" : "返回概览") {
+          if a.discovery == nil { a.discover() } else { a.goBackToDiscovery() }
+        }
+      }
       if let disk = a.disk {
         Text("\(disk.name)　\(sizeText(disk.available)) 可用 / \(sizeText(disk.capacity))")
           .monospacedDigit()
@@ -204,7 +265,7 @@ struct Workspace: View {
   var busy: some View {
     VStack(spacing: 20) {
       ProgressView()
-      Text(a.working ? "正在核对文件并更新记录" : "正在只读扫描").font(.title2.bold())
+      Text(a.working ? "正在核对文件并更新记录" : a.summaryScan ? "正在统计主目录" : "正在只读扫描").font(.title2.bold())
       if !a.working {
         Text("\(a.progress?.entries ?? 0) 项　·　" + sizeText(a.progress?.bytes ?? 0))
           .monospacedDigit()
@@ -229,15 +290,20 @@ struct Workspace: View {
         VStack(alignment: .leading, spacing: 18) {
           Label(a.disk?.name ?? "本机磁盘", systemImage: "internaldrive").foregroundStyle(t.accent)
             .font(.headline)
+          if let disk = a.disk, disk.available < disk.capacity / 10 {
+            Label("可用空间低于 10%，建议先检查大目录", systemImage: "exclamationmark.triangle")
+              .font(.callout).foregroundStyle(t.ink)
+          }
           Text("空间都用在哪儿了？").font(.system(size: 31, weight: .semibold, design: t.titleType))
-          Text("选择或拖入文件夹，查看哪些内容最占空间。扫描只读取文件信息，不会移动文件。").foregroundStyle(t.muted).lineSpacing(6)
+          Text("先统计主目录和隐藏文件夹，再深入分析大目录。扫描只读文件信息，不会移动文件。").foregroundStyle(t.muted).lineSpacing(6)
             .fixedSize(horizontal: false, vertical: true)
+          HomeAction()
           HStack {
             Button {
               a.selectFolder()
             } label: {
               Label("选择文件夹", systemImage: "folder.badge.plus")
-            }.buttonStyle(AtlasButton(theme: t, primary: true))
+            }.buttonStyle(AtlasButton(theme: t))
             Button("扫描下载目录") {
               a.scan(
                 FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"))
@@ -298,7 +364,9 @@ struct DirectoryTitle: View {
         Label("更换目录", systemImage: "folder")
       }.buttonStyle(AtlasButton(theme: a.theme))
       Button {
-        if let r = a.report { a.scan(URL(fileURLWithPath: r.root.path), after: a.page) }
+        if let r = a.report {
+          a.scan(URL(fileURLWithPath: r.root.path), after: a.page, overview: r.overview)
+        }
       } label: {
         Label("重新扫描", systemImage: "arrow.clockwise")
       }.buttonStyle(AtlasButton(theme: a.theme))

@@ -202,3 +202,36 @@ public final class History: @unchecked Sendable {
     try run("DELETE FROM records WHERE scope='operations' AND id=?", [id.uuidString])
   }
 }
+
+// Journal non-Trash operations before starting. Interrupted records remain visible for review.
+extension History {
+  public func record(
+    root: Node, item: Node, label: String, state: Receipt.State,
+    operation: () throws -> String
+  ) throws {
+    guard [.shared, .maintained, .archived].contains(state) else {
+      throw AtlasError.invalid("不支持的记录类型")
+    }
+    let scope =
+      state == .maintained ? FileManager.default.homeDirectoryForCurrentUser.path : root.path
+    let device = state == .maintained ? try Identity(fileStat(scope)) : root.identity
+    let measurement = Measurement(root: scope, identity: device, target: nil)
+    var record = Receipt(
+      id: UUID(), date: Date(), batch: UUID(), measurement: measurement,
+      original: label, bytes: state == .maintained ? 0 : item.bytes, identity: item.identity,
+      parent: root.identity,
+      state: .pending, message: "操作未完成，请先核对原文件和目标位置。")
+    try save(record)
+    do {
+      record.message = try operation()
+      record.state = state
+    } catch {
+      record.state = .failed
+      record.message = error.localizedDescription
+      try save(record)
+      throw error
+    }
+    record.measurement = measurement.refreshed()
+    try save(record)
+  }
+}

@@ -53,6 +53,14 @@ struct ComparePanel: View {
   @EnvironmentObject private var a: Atlas
   @State private var task: Task<Void, Never>?
   @State private var images = false
+  @State private var entire = false
+  @State private var pair: Pair?
+  private struct Pair: Identifiable {
+    let copy: Node
+    let keep: Node
+    var id: String { copy.path }
+  }
+  private var scope: Node? { entire ? a.report?.root : a.active }
   @State private var error = ""
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
@@ -60,7 +68,17 @@ struct ComparePanel: View {
         Text("完全相同").tag(false)
         Text("相似图片 · 实验").tag(true)
       }.pickerStyle(.segmented).disabled(task != nil)
-      Text(a.report?.root.path ?? "").lineLimit(1).truncationMode(.middle)
+      if !a.trail.isEmpty {
+        Picker("范围", selection: $entire) {
+          Text("当前目录").tag(false)
+          Text("整个扫描范围").tag(true)
+        }.disabled(task != nil)
+      }
+      Text(scope?.path ?? "").lineLimit(1).truncationMode(.middle)
+      if let scope {
+        Text("范围内共 " + sizeText(scope.logical) + " 内容 · " + String(scope.files) + " 个文件").font(
+          .caption)
+      }
       Text(
         images
           ? "将读取本地图片并比较缩略图，单张上限 32 MiB，最多 4096 个特征组。结果仅供查看，可能误判。"
@@ -76,18 +94,29 @@ struct ComparePanel: View {
         }
         Text(error).foregroundStyle(.orange)
       }
-      if let result = images ? a.similar : a.duplicates {
-        Text("\(result.groups.count) 组 · 另跳过 \(result.skipped) 项。共享块可能影响实际回收量。")
+      if let result = images ? a.similar : a.duplicates, result.scope == scope?.path, task == nil {
+        Text("\(result.groups.count) 组 · 跳过 \(result.skipped) 项 · 已共享 \(result.alreadyShared) 份")
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 10) {
             ForEach(result.groups.indices, id: \.self) { i in
               let group = result.groups[i]
-              Text("第 \(i+1) 组 · \(group.count) 份").font(.headline)
+              Text(
+                "第 \(i+1) 组 · \(group.count) 份"
+                  + (images ? "" : " · 额外独占 " + sizeText(Comparison.savings(group)))
+              )
+              .font(.headline)
               ForEach(group) { node in
                 HStack {
                   Text(node.path).lineLimit(1).truncationMode(.middle).help(node.path)
                   Spacer()
-                  Text(sizeText(node.logical)).monospacedDigit()
+                  Text(images ? sizeText(node.logical) : node.privateText).monospacedDigit()
+                  if !images, let keep = group.first, node.path != keep.path, node.estimate > 0 {
+                    Button("共享…") { pair = Pair(copy: node, keep: keep) }
+                      .disabled(
+                        a.stale || a.history == nil || node.overlaps(a.retained)
+                          || keep.overlaps(a.retained)
+                          || node.overlaps(a.selected) || keep.overlaps(a.selected))
+                  }
                   PreviewButton(node: node)
                   Button("定位") { a.show(node) }
                   if !images
@@ -111,9 +140,29 @@ struct ComparePanel: View {
         }.frame(height: 252)
       }
     }.onDisappear { task?.cancel() }
+      .alert(
+        "用 APFS 共享相同内容？",
+        isPresented: Binding(
+          get: { pair != nil }, set: { if !$0 { pair = nil } }), presenting: pair
+      ) { item in
+        Button("取消", role: .cancel) {}
+        Button("确认已停止使用，开始共享") {
+          guard let date = a.report?.date else { return }
+          let retained = a.retained
+          a.perform(label: item.copy.path, state: .shared, item: item.copy) {
+            try CloneSharing.share(
+              copy: item.copy, keeping: item.keep, scannedAt: date, retained: retained)
+            return "已共享，两个路径均保留。来源 " + item.keep.path
+          }
+        }
+      } message: { item in
+        Text(
+          "保留 \(item.keep.path)\n替换 \(item.copy.path)\n独占 \(item.copy.privateText)。两个路径可独立写入。替换项的文件编号和系统变更时间会变化，无法通过废纸篓撤销。请先退出相关应用。"
+        )
+      }
   }
   private func start() {
-    guard let root = a.report?.root else { return }
+    guard let root = scope else { return }
     error = ""
     let mode = images
     let work = Task.detached(priority: .utility) { try Comparison.find(in: root, images: mode) }
@@ -124,7 +173,12 @@ struct ComparePanel: View {
           operation: { try await work.value },
           onCancel: { work.cancel() })
         try Task.checkCancellation()
-        if mode { a.similar = result } else { a.duplicates = result }
+        if mode {
+          a.similar = result
+        } else {
+          a.duplicates = result
+          a.verifiedGroups[result.scope] = result.groups
+        }
       } catch is CancellationError {} catch { self.error = error.localizedDescription }
     }
   }
@@ -186,9 +240,13 @@ struct BatchHeader: View {
       VStack(alignment: .leading, spacing: 8) {
         HStack {
           Text(first.date.formatted()).font(.headline)
-          Text(
-            "可尝试恢复 \(moved) · 失败 \(failed) · 已恢复 \(restored) · 待核实 \(items.count-moved-failed-restored)"
-          )
+          if [.shared, .archived, .maintained].contains(first.state) {
+            Text(first.state == .shared ? "APFS 共享" : first.state == .archived ? "归档副本" : "缓存维护")
+          } else {
+            Text(
+              "可尝试恢复 \(moved) · 失败 \(failed) · 已恢复 \(restored) · 待核实 \(items.count-moved-failed-restored)"
+            )
+          }
           Spacer()
           if let batch = first.batch {
             Button("复测可用量") {

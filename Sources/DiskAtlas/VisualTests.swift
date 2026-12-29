@@ -9,6 +9,7 @@ import SwiftUI
     Task { @MainActor in
       do {
         let r = try Scanner.scan(URL(fileURLWithPath: args[2]))
+        let discovery = try Scanner.scan(URL(fileURLWithPath: args[2]), overview: true)
         a.receipts = []
         let old = a.theme
         let frames: [(Theme, Page?, Bool)] = [
@@ -19,12 +20,16 @@ import SwiftUI
           (.eclipse, .overview, true), (.console, .clean, true), (.eclipse, .browse, true),
           (.console, nil, true), (.eclipse, nil, true), (.mac, .clean, true), (.mac, .browse, true),
           (.eclipse, .changes, true), (.mac, .changes, true), (.mac, .overview, false),
+          (.crystal, .overview, false), (.crystal, .overview, true), (.crystal, nil, false),
+          (.crystal, nil, true), (.crystal, .browse, true), (.crystal, .clean, true),
+          (.crystal, .changes, true), (.crystal, .history, true),
+          (.orbit, .overview, true), (.mac, .overview, true), (.orbit, .clean, true),
         ]
         for (i, frame) in frames.enumerated() {
           let (theme, page, compact) = frame
           a.theme = theme
           a.page = page ?? .overview
-          a.report = page == nil ? nil : r
+          a.report = page == nil ? nil : ((30...31).contains(i) ? discovery : r)
           try await Task.sleep(for: .milliseconds(350))
           guard let window = NSApp.windows.first(where: { $0.title == "Disk Atlas" }),
             let v = window.contentView
@@ -42,7 +47,9 @@ import SwiftUI
         a.theme = old
         a.report = r
         a.selected = Set(r.candidates.prefix(3).map(\.path))
-        for (i, panel) in [Panel.review, .compare, .export, .settings].enumerated() {
+        for (i, panel) in [Panel.review, .compare, .export, .settings, .types, .maintenance, .about]
+          .enumerated()
+        {
           a.panel = panel
           try await Task.sleep(for: .milliseconds(500))
           guard let window = NSApp.windows.first(where: { $0.title == "Disk Atlas" }),

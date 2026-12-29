@@ -15,7 +15,7 @@ extension Node {
   public func validateContent() throws {
     try validate(fileStat(path))
   }
-  fileprivate func reading<T>(_ body: (FileHandle) throws -> T) throws -> T {
+  func reading<T>(_ body: (FileHandle) throws -> T) throws -> T {
     try validateContent()
     let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
     guard fd >= 0 else { throw AtlasError.invalid("文件不可读") }
@@ -27,6 +27,21 @@ extension Node {
     let result = try body(file)
     try validateContent()
     return result
+  }
+  // Reject differences cheaply before reading multi-gigabyte content. A sample never proves equality.
+  fileprivate func sample() throws -> SHA256.Digest {
+    try reading { file in
+      var hash = SHA256()
+      for offset in [0, logical / 2, logical - 4096] {
+        try Task.checkCancellation()
+        try file.seek(toOffset: UInt64(offset))
+        guard let part = try file.read(upToCount: 4096), part.count == 4096 else {
+          throw AtlasError.invalid("无法读取文件片段")
+        }
+        hash.update(data: part)
+      }
+      return hash.finalize()
+    }
   }
   fileprivate func hashContent() throws -> SHA256.Digest {
     try reading { file in
@@ -87,8 +102,12 @@ extension Node {
 public struct Comparison: Sendable {
   public var groups = [[Node]]()
   public var skipped = 0
+  public var alreadyShared = 0
+  public var scope = ""
   public static func find(in root: Node, images: Bool = false) throws -> Self {
     var output = Self()
+    output.scope = root.path
+    var streams = [Int32: Set<UInt64>]()
     var buckets = [Int64: [Node]]()
     var seen = Set<Identity>()
     var imagesByHash = [UInt64: [Node]]()
@@ -97,6 +116,12 @@ public struct Comparison: Sendable {
       guard !n.isDirectory, n.logical > 0, seen.insert(n.identity).inserted else { return }
       guard !n.unsafeDescendant else {
         output.skipped += 1
+        return
+      }
+      if !images, let stream = n.streamID,
+        !streams[n.identity.device, default: []].insert(stream).inserted
+      {
+        output.alreadyShared += 1
         return
       }
       if images {
@@ -115,9 +140,19 @@ public struct Comparison: Sendable {
       }
     }
     if images { output.groups = imagesByHash.values.filter { $0.count > 1 } }
-    for files in buckets.values where files.count > 1 {
+    for (size, files) in buckets where files.count > 1 {
+      var pending = files
+      if size >= 1_048_576 {
+        var samples = [SHA256.Digest: [Node]]()
+        for file in files {
+          do { samples[try file.sample(), default: []].append(file) } catch is CancellationError {
+            throw CancellationError()
+          } catch { output.skipped += 1 }
+        }
+        pending = samples.values.filter { $0.count > 1 }.flatMap { $0 }
+      }
       var matches = [SHA256.Digest: [Node]]()
-      for n in files {
+      for n in pending {
         try Task.checkCancellation()
         do {
           let digest = try n.hashContent()
@@ -127,7 +162,19 @@ public struct Comparison: Sendable {
       }
       output.groups += matches.values.filter { $0.count > 1 }
     }
-    output.groups.sort { $0[0].logical > $1[0].logical }
+    if !images {
+      output.groups = output.groups.map { group in
+        group.sorted { $0.estimate == $1.estimate ? $0.path < $1.path : $0.estimate < $1.estimate }
+      }
+    }
+    output.groups.sort { left, right in
+      if !images {
+        let a = savings(left)
+        let b = savings(right)
+        if a != b { return a > b }
+      }
+      return left[0].logical > right[0].logical
+    }
     return output
   }
 }

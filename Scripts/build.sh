@@ -5,7 +5,7 @@ swift build -c release
 bin="$(swift build -c release --show-bin-path)"
 arch="$(uname -m)"
 mkdir -p dist
-stage="$(mktemp -d "$PWD/dist/package.XXXXXX")"
+stage="$(mktemp -d "$PWD/dist/.package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 app="$stage/Disk Atlas.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -33,7 +33,9 @@ codesign --force --options runtime --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 zip="Disk-Atlas-$arch.zip"
 ditto -c -k --norsrc --keepParent "$app" "$stage/$zip"
-if [[ -e "dist/Disk Atlas.app" ]]; then mv "dist/Disk Atlas.app" "$stage/previous.app"; fi
-mv "$app" dist/
 mv "$stage/$zip" dist/
 (cd dist && shasum -a 256 "$zip" | tee "$zip.sha256")
+# Keep the bundle inside the ZIP so Spotlight only lists the installed app.
+ln -s "$zip" "$stage/current.zip"
+mv -f "$stage/current.zip" dist/current.zip
+if [[ "${INSTALL:-0}" == 1 ]]; then Scripts/install.sh; fi

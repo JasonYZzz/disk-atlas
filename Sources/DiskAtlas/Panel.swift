@@ -10,17 +10,22 @@ struct PanelView: View {
   @AppStorage("cap") var cap = 64
   @AppStorage("watchRoot") var watchRoot = ""
   @AppStorage("watchGB") var watchGB = 20
+  @AppStorage("trackGrowth") var trackGrowth = false
   @State var confirm = false
   @State var clear = false
   @State var verified = false
   var title: String {
     switch panel {
     case .settings: return "偏好设置"
+    case .about: return "关于 Disk Atlas"
     case .review: return "清理清单"
     case .detail: return "项目详情"
     case .compare: return "本地查重"
+    case .maintenance: return "开发缓存维护"
+    case .types: return "扩展名排行"
     case .export: return "预览匿名报告"
     case .coverage: return "扫描范围"
+    case .ai: return "AI 空间解释"
     }
   }
   var body: some View {
@@ -33,11 +38,15 @@ struct PanelView: View {
       Divider()
       switch panel {
       case .settings: settings
+      case .about: AboutView(updates: a.updates, theme: a.theme)
       case .review: review
       case .detail: details
       case .coverage: coverage
       case .compare: ComparePanel()
+      case .maintenance: MaintenancePanel()
+      case .types: ExtensionPanel()
       case .export: ExportPanel()
+      case .ai: AIInsightsPanel()
       }
     }.padding(26).frame(width: 600)
       .background(a.theme.bg).foregroundStyle(a.theme.ink).tint(a.theme.accent)
@@ -48,21 +57,33 @@ struct PanelView: View {
       Picker("界面主题", selection: $a.theme) {
         ForEach(Theme.allCases) { t in Text(t.rawValue).tag(t) }
       }.pickerStyle(.segmented)
-      Toggle("在菜单栏显示 Disk Atlas", isOn: $statusItem)
+      HStack {
+        Toggle("在菜单栏显示 Disk Atlas", isOn: $statusItem)
+        Spacer()
+        Button("关于与更新…") { a.panel = .about }
+      }
       if statusItem {
         HStack {
           if let r = a.report {
             Button("监测当前卷 · " + r.volume.name) {
               UserDefaults.standard.set(Int(r.root.identity.device), forKey: "watchDevice")
+              trackGrowth = false
               watchRoot = r.root.path
             }
           }
           if !watchRoot.isEmpty {
             Stepper("低于 \(watchGB) GB 提示", value: $watchGB, in: 1...500)
-            Button("停止") { watchRoot = "" }
+            Button("停止") {
+              trackGrowth = false
+              watchRoot = ""
+            }
           }
         }
-        if !watchRoot.isEmpty { Text(watchRoot).lineLimit(1).truncationMode(.middle) }
+        if !watchRoot.isEmpty {
+          Text(watchRoot).lineLimit(1).truncationMode(.middle)
+          Toggle("每 30 分钟统计此目录，记录一级名称与容量，在菜单栏显示最大增长项", isOn: $trackGrowth)
+            .disabled(!a.keepHistory)
+        }
       }
       HStack {
         Toggle("保存目录快照", isOn: $a.keepHistory)
@@ -114,7 +135,14 @@ struct PanelView: View {
     if let r = a.report {
       Text(r.root.path).textSelection(.enabled)
       Text("\(r.date.formatted()) · \(r.root.files) 个文件 · 跳过 \(r.skipped) 项")
-      Text("逻辑大小 " + sizeText(r.root.logical) + "　分配空间 " + sizeText(r.root.bytes))
+      Text(
+        "逻辑大小 " + sizeText(r.root.logical) + "　分配 " + sizeText(r.root.bytes) + "　独占 "
+          + r.root.privateText)
+      if !r.omissions.isEmpty {
+        Text(
+          r.omissions.keys.sorted().map { $0 + " " + String(r.omissions[$0] ?? 0) }.joined(
+            separator: "　"))
+      }
       Text("不跟随链接，不跨卷。硬链接只计算一次。共享块、快照和压缩可能影响实际释放量。以下最多列出 200 条。").foregroundStyle(a.theme.muted)
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 8) {
@@ -136,6 +164,7 @@ struct PanelView: View {
       }
       Text(n.path).textSelection(.enabled)
       Text("分配空间 " + sizeText(n.bytes) + "　逻辑大小 " + sizeText(n.logical))
+      Text("独占空间 " + n.privateText + "　·　" + n.context).font(.callout)
       Text("最近修改 " + n.changed.formatted() + "　·　" + n.risk.name)
       Text(n.reason).foregroundStyle(a.theme.muted)
       if n.risk == .build {
@@ -155,6 +184,26 @@ struct PanelView: View {
       }
       HStack {
         Button("在 Finder 中显示") { a.show(n) }
+        if a.canDelete(n) {
+          Button("移入废纸篓…") {
+            a.requestDelete(n)
+            dismiss()
+          }.buttonStyle(AtlasButton(theme: a.theme))
+        }
+        if n.isDirectory && !n.incomplete {
+          Button("归档副本…") {
+            let picker = NSOpenPanel()
+            picker.canChooseDirectories = true
+            picker.canChooseFiles = false
+            picker.canCreateDirectories = true
+            picker.prompt = "复制并校验"
+            picker.message = "选择本地归档位置。将读取并逐字节校验副本，保留原件，不会释放空间。建议选择另一块磁盘。"
+            guard picker.runModal() == .OK, let destination = picker.url else { return }
+            a.perform(label: n.path, state: .archived, item: n) {
+              try Archive.copy(n, to: destination)
+            }
+          }.disabled(a.stale || a.history == nil)
+        }
         if n.isDirectory && !a.exclusions.contains(n.path) {
           Button("排除此目录") {
             a.exclusions.append(n.path)
@@ -176,7 +225,7 @@ struct PanelView: View {
   @ViewBuilder var review: some View {
     if a.selected.isEmpty {
       Text("清单为空。请先检查各项用途和处理影响。")
-      if a.report != nil {
+      if let report = a.report, !report.overview {
         Button("查看清理建议") {
           dismiss()
           a.page = .clean
@@ -189,7 +238,8 @@ struct PanelView: View {
         if let r = a.report { Validity(report: r) }
       }
       if let capacity = a.capacity {
-        Text("目标可用 " + sizeText(capacity.target) + " · 已选体积不等于已释放空间").foregroundStyle(a.theme.muted)
+        Text("目标可用 " + sizeText(capacity.target) + " · 已选独占量 " + sizeText(a.estimate) + "（未知未计入）")
+          .foregroundStyle(a.theme.muted)
       }
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 12) {
@@ -206,7 +256,7 @@ struct PanelView: View {
             }
             Text(
               (a.suggested.contains(n.path) ? "按建议加入" : "手动加入") + " · " + sizeText(n.bytes) + " · "
-                + n.changed.formatted())
+                + n.changed.formatted() + " · 独占 " + n.privateText)
             Text(n.risk.name + "　" + n.evidence).font(.callout)
               .foregroundStyle(a.theme.muted)
             Divider()

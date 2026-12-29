@@ -12,6 +12,8 @@ struct Overview: View {
       DirectoryTitle(node: node)
       if t == .console {
         ConsoleShelf(node: node).id(node.path)
+      } else if t == .crystal {
+        CrystalDirectory(node: node).id(node.path)
       } else {
         directory.id(node.path)
       }
@@ -112,11 +114,11 @@ struct Overview: View {
     let manual = report.candidates.filter { $0.risk == .review && !$0.overlaps(a.retained) }.count
     let title: String
     if manual == 0 && rebuild.isEmpty {
-      title = "本次扫描没有清理建议"
+      title = "查看大目录与项目批次"
     } else if rebuild.isEmpty {
       title = "仅有需手动核对的文件"
     } else {
-      title = "可重建候选  " + sizeText(rebuild.reduce(0) { $0 + $1.bytes })
+      title = "预计可回收  " + sizeText(rebuild.reduce(0) { $0 + $1.estimate })
     }
     return HStack(spacing: 18) {
       Image(systemName: "square.stack.3d.up.fill").font(.title).foregroundStyle(t.accent)
@@ -124,16 +126,16 @@ struct Overview: View {
         Text(title).font(.title3.bold())
         Text(
           (manual == 0 && rebuild.isEmpty)
-            ? "可以浏览文件，或更换目录继续查看。"
+            ? "没有可自动规划的缓存。已读文件独占 " + report.root.privateText + "，可按目录核对。"
             : "扫描范围内有 \(rebuild.count) 项缓存候选，另有 \(manual) 项需手动核对。移入废纸篓后仍占空间。"
         )
         .foregroundStyle(t.muted).font(.callout)
       }
       Spacer()
       Button {
-        a.page = (manual == 0 && rebuild.isEmpty) ? .browse : .clean
+        a.page = .clean
       } label: {
-        Label((manual == 0 && rebuild.isEmpty) ? "浏览文件" : "查看清理建议", systemImage: "arrow.right")
+        Label((manual == 0 && rebuild.isEmpty) ? "检查占用" : "查看清理建议", systemImage: "arrow.right")
       }.buttonStyle(AtlasButton(theme: t, primary: true))
     }.padding(18).surface(t).padding(.vertical, 16)
   }
@@ -145,6 +147,7 @@ struct FileRow: View {
   var navigate = false
   var selectable = false
   var recommended = false
+  var showsDelete = false
   var body: some View {
     HStack(spacing: 14) {
       if selectable {
@@ -171,12 +174,22 @@ struct FileRow: View {
       if !n.isDirectory { PreviewButton(node: n) }
       Text(n.overlaps(a.retained) ? "已保留" : n.risk.name).font(.caption).foregroundStyle(
         n.risk == .build ? a.theme.accent : a.theme.muted)
-      Text(sizeText(n.bytes)).monospacedDigit().frame(width: 95, alignment: .trailing)
+      VStack(alignment: .trailing, spacing: 3) {
+        Text(sizeText(n.bytes))
+        Text("独占 " + n.privateText).font(.caption).foregroundStyle(a.theme.muted)
+      }.monospacedDigit().frame(minWidth: 102, alignment: .trailing)
       Button {
         a.show(n)
       } label: {
         Image(systemName: "magnifyingglass")
       }.help("在 Finder 中显示")
+      if showsDelete && a.canDelete(n) {
+        Button {
+          a.requestDelete(n)
+        } label: {
+          Image(systemName: "trash")
+        }.help("移入废纸篓，可在操作记录中恢复")
+      }
       Button {
         a.inspect(n)
       } label: {
@@ -193,7 +206,7 @@ struct Cleanup: View {
   private func planning(_ plan: [Node]) -> some View {
     let capacity = a.capacity
     let goal = capacity?.required ?? 0
-    let total = plan.reduce(Int64(0)) { $0 + $1.bytes }
+    let total = plan.reduce(Int64(0)) { $0 + $1.estimate }
     let fresh = Set(plan.map(\.path)).subtracting(a.selected)
     return VStack(alignment: .leading, spacing: 12) {
       HStack {
@@ -225,13 +238,13 @@ struct Cleanup: View {
           Text("当前可用量已达到目标，无需添加建议。")
         } else {
           Text(
-            "需增加 " + sizeText(goal) + "　建议 " + sizeText(total) + "　候选还差 "
+            "需增加 " + sizeText(goal) + "　预计可回收 " + sizeText(total) + "　还差 "
               + sizeText(max(0, goal - total)))
           Spacer()
           Text("新增 \(fresh.count) 项 · 已在清单 \(plan.count-fresh.count) 项")
         }
       }.font(.headline).monospacedDigit()
-      Text("仅规划可重建候选。手选项单独保留，移入废纸篓后仍占空间。")
+      Text("只计可重建项的已知独占空间。移入废纸篓仍占空间，实际变化请在操作记录复测。")
         .font(.callout).foregroundStyle(a.theme.muted)
     }.padding(16).surface(a.theme)
   }
@@ -243,7 +256,7 @@ struct Cleanup: View {
       HStack {
         Text("按容量规划").font(.title.bold())
         Spacer()
-        Text(report.volume.name + " · 可用 " + sizeText(report.volume.available))
+        Text(report.volume.name + " · 可用 " + sizeText(a.disk?.available ?? report.volume.available))
         Validity(report: report)
       }.padding(.top, 16)
       Text(
@@ -256,9 +269,11 @@ struct Cleanup: View {
           Text("全部").tag(0)
           Text("可重建").tag(1)
           Text("需核对").tag(2)
-        }.labelsHidden().pickerStyle(.segmented).frame(width: 256)
+          Text("大目录").tag(3)
+        }.labelsHidden().pickerStyle(.segmented).frame(width: 292)
         Spacer()
         Text("已选 \(a.selected.count) 项 · " + sizeText(a.sum))
+        Button("维护缓存") { a.panel = .maintenance }
         Button("复核清单") { a.panel = .review }.buttonStyle(AtlasButton(theme: a.theme))
       }
       let rows = report.candidates.filter {
@@ -269,9 +284,11 @@ struct Cleanup: View {
           ForEach(rows) { n in
             FileRow(n: n, selectable: true, recommended: recommended.contains(n.path))
           }
-          if rows.isEmpty {
-            Text("没有符合条件的项目。最近 30 天内修改的内容和受保护目录会保留。").foregroundStyle(a.theme.muted).padding(
-              .top, 65)
+          if filter == 3 || (filter == 0 && rows.isEmpty) {
+            InspectionList(node: a.active ?? report.root, isRoot: a.trail.isEmpty)
+          } else if rows.isEmpty {
+            Text("没有符合条件的项目，可切换到大目录查看。")
+              .foregroundStyle(a.theme.muted).padding(.top, 40)
           }
         }
       }
@@ -282,27 +299,32 @@ struct Changes: View {
   @EnvironmentObject var a: Atlas
   let report: Report
   @State var priorID: UUID?
+  @State private var growthOnly = true
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack {
         Text("空间变化").font(.title.bold())
         Spacer()
-        Toggle(
-          "下次起记录此目录的深层路径",
-          isOn: Binding(
-            get: { a.deepRoots.contains(report.root.path) },
-            set: {
-              if $0 {
-                a.deepRoots.insert(report.root.path)
-              } else {
-                a.deepRoots.remove(report.root.path)
+        if !report.overview {
+          Toggle(
+            "下次起记录此目录的深层路径",
+            isOn: Binding(
+              get: { a.deepRoots.contains(report.root.path) },
+              set: {
+                if $0 {
+                  a.deepRoots.insert(report.root.path)
+                } else {
+                  a.deepRoots.remove(report.root.path)
+                }
               }
-            }
-          )
-        ).disabled(!a.keepHistory)
-        Button("重新扫描") { a.scan(URL(fileURLWithPath: report.root.path), after: .changes) }
+            )
+          ).disabled(!a.keepHistory)
+        }
+        Button("重新扫描") {
+          a.scan(URL(fileURLWithPath: report.root.path), after: .changes, overview: report.overview)
+        }
       }.padding(.top, 18)
-      Text("每种记录模式需要两次同范围扫描。深层数据包含父子项，变化量不能相加。")
+      Text(report.overview ? "对比两次主目录概览的一级占用，跳过的子树不参与比较。" : "每种记录模式需要两次同范围扫描。深层数据包含父子项，变化量不能相加。")
         .font(.callout).foregroundStyle(a.theme.muted)
       if let now = a.snapshots.first,
         let prev = a.snapshots.dropFirst().first(where: { $0.id == priorID })
@@ -327,7 +349,10 @@ struct Changes: View {
               : (now.total >= prev.total ? "增加 " : "减少 ") + sizeText(abs(now.total - prev.total))
           ).foregroundStyle(a.theme.accent)
         }
-        let changes = now.changes(since: prev, root: report.root.path)
+        Toggle("仅看增长", isOn: $growthOnly).toggleStyle(.checkbox)
+        let changes = now.changes(since: prev, root: report.root.path).filter {
+          !growthOnly || $0.change > 0
+        }
         ScrollView {
           LazyVStack {
             if changes.isEmpty { Text("没有可比较的变化").padding(30) }
@@ -348,10 +373,13 @@ struct Changes: View {
           }
         }
       } else {
-        Text(a.keepHistory ? "再次扫描同一目录后，可以对比一级目录和文件的占用变化。" : "快照已关闭。可在设置中开启本机快照。").foregroundStyle(
-          a.theme.muted)
-
-        Spacer()
+        let hint = a.keepHistory ? "再次扫描同一目录后，可以对比一级目录和文件的占用变化。" : "快照已关闭。可在设置中开启本机快照。"
+        if a.theme == .crystal {
+          CrystalPlaceholder(symbol: "chart.xyaxis.line", title: "暂无可比较的快照", detail: hint)
+        } else {
+          Text(hint).foregroundStyle(a.theme.muted)
+          Spacer()
+        }
       }
     }.frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -368,7 +396,7 @@ struct HistoryPage: View {
       Text("净变化包含其他进程写入和系统快照的影响。").font(.caption).foregroundStyle(a.theme.muted)
       ScrollView {
         LazyVStack(alignment: .leading) {
-          if a.receipts.isEmpty { Text("暂无操作记录").padding(.vertical, 20) }
+          if a.receipts.isEmpty && a.theme != .crystal { Text("暂无操作记录").padding(.vertical, 20) }
           let grouped = Dictionary(grouping: a.receipts) { $0.batch ?? $0.id }
           let groups = grouped.values.sorted { $0[0].date > $1[0].date }
           ForEach(groups, id: \.first?.id) { group in
@@ -377,8 +405,11 @@ struct HistoryPage: View {
               HStack {
                 VStack(alignment: .leading, spacing: 6) {
                   Text(item.original).lineLimit(1).truncationMode(.middle).help(item.original)
-                  Text(item.date.formatted() + " · " + sizeText(item.bytes) + " · " + item.message)
-                    .font(.caption).foregroundStyle(a.theme.muted)
+                  Text(
+                    item.date.formatted() + (item.bytes > 0 ? " · " + sizeText(item.bytes) : "")
+                      + " · " + item.message
+                  )
+                  .font(.caption).foregroundStyle(a.theme.muted)
                 }
                 Spacer()
                 if item.state == .moved {
@@ -390,6 +421,10 @@ struct HistoryPage: View {
             }
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
+      }.overlay {
+        if a.receipts.isEmpty && a.theme == .crystal {
+          CrystalPlaceholder(symbol: "clock.arrow.circlepath", title: "暂无操作记录")
+        }
       }
     }
     .alert(
